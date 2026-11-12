@@ -245,9 +245,18 @@ func (tm *TopologyMatch) Filter(ctx context.Context, cycleState fwk.CycleState, 
 		qos:             qos,
 	}
 	status := handler(lh, pod, &fi)
+
+	if status.IsRejected() && info.Underestimated {
+		// avoid false Unschedulable that could trigger preemption by returning a UnschedulableAndUnresolvable error
+		reasons := status.Reasons()
+		reasons = append(reasons, "node is marked with terminated own pods")
+		status = fwk.NewStatus(fwk.UnschedulableAndUnresolvable, reasons...)
+	}
+
 	if !isPreemptionFlow && status != nil {
 		tm.nrtCache.NodeMaybeOverReserved(nodeName, pod)
 	}
+
 	return status
 }
 
