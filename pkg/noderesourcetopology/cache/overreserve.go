@@ -150,7 +150,7 @@ func (ov *OverReserve) GetCachedNRTCopy(ctx context.Context, nodeName string, po
 	return nrt, info
 }
 
-func (ov *OverReserve) GetCachedNUMAPlacementInfo(nodeName string) *numaplacement.EncodedInfo {
+func (ov *OverReserve) GetCachedNUMAPlacementInfo(_ context.Context, nodeName string) *numaplacement.EncodedInfo {
 	ov.lock.Lock()
 	defer ov.lock.Unlock()
 	return ov.nrts.GetNUMAPlacementInfoByNodeName(nodeName)

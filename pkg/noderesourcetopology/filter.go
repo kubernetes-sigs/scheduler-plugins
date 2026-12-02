@@ -210,7 +210,7 @@ func (tm *TopologyMatch) Filter(ctx context.Context, cycleState fwk.CycleState, 
 	isPreemptionFlow := len(victims) > 0
 	if isPreemptionFlow {
 		lh.V(4).Info("preemption flow detected", "victimsCount", len(victims))
-		numaPlacementInfo := tm.nrtCache.GetCachedNUMAPlacementInfo(nodeName)
+		numaPlacementInfo := tm.nrtCache.GetCachedNUMAPlacementInfo(ctx, nodeName)
 		if numaPlacementInfo != nil && numaPlacementInfo.Containers() != 0 {
 			nodeTopology, err = preemption.GetNRTPostPodsEviction(lh, nodeTopology.DeepCopy(), victims, numaPlacementInfo)
 			if err != nil {
