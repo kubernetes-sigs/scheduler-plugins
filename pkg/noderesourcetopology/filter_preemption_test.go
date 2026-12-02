@@ -46,7 +46,7 @@ func (f *fakeFilterCache) GetCachedNRTCopy(_ context.Context, _ string, _ *v1.Po
 	return f.nrt.DeepCopy(), nrtcache.CachedNRTInfo{Fresh: true, Generation: 1}
 }
 
-func (f *fakeFilterCache) GetCachedNUMAPlacementInfo(_ string) *numaplacement.EncodedInfo {
+func (f *fakeFilterCache) GetCachedNUMAPlacementInfo(_ context.Context, _ string) *numaplacement.EncodedInfo {
 	return f.numaPlacement
 }
 
