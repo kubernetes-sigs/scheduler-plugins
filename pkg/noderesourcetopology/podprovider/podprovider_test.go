@@ -26,12 +26,62 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes/fake"
 	podlisterv1 "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
+	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/utils/ptr"
 
 	apiconfig "sigs.k8s.io/scheduler-plugins/apis/config"
 )
+
+type sharedInformerHandle struct {
+	fwk.Handle
+	factory informers.SharedInformerFactory
+}
+
+func (h sharedInformerHandle) SharedInformerFactory() informers.SharedInformerFactory {
+	return h.factory
+}
+
+func TestNewFromHandleReusesSharedPodNodeIndex(t *testing.T) {
+	factory := informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0)
+	lh := testr.New(t)
+	config := &apiconfig.NodeResourceTopologyCache{InformerMode: ptr.To(apiconfig.CacheInformerShared)}
+
+	firstInformer, firstLister, err := NewFromHandle(lh, sharedInformerHandle{factory: factory}, config)
+	if err != nil {
+		t.Fatalf("initialize first profile: %v", err)
+	}
+	secondInformer, secondLister, err := NewFromHandle(lh, sharedInformerHandle{factory: factory}, config)
+	if err != nil {
+		t.Fatalf("initialize second profile: %v", err)
+	}
+	if firstInformer != secondInformer {
+		t.Fatal("profiles did not reuse the shared pod informer")
+	}
+
+	for _, pod := range []*corev1.Pod{
+		makePod("running", corev1.PodRunning, "node1"),
+		makePod("pending", corev1.PodPending, "node1"),
+		makePod("different-node", corev1.PodRunning, "node2"),
+		makePod("unbound", corev1.PodRunning, ""),
+	} {
+		if err := firstInformer.GetIndexer().Add(pod); err != nil {
+			t.Fatalf("add pod %s to shared informer: %v", pod.Name, err)
+		}
+	}
+	for i, lister := range []Lister{firstLister, secondLister} {
+		pods, err := lister.ListByNode(lh, "node1")
+		if err != nil {
+			t.Fatalf("list pods for profile %d: %v", i+1, err)
+		}
+		if diff := cmp.Diff([]string{"running"}, podNames(pods)); diff != "" {
+			t.Errorf("profile %d pods (-want +got):\n%s", i+1, diff)
+		}
+	}
+}
 
 type fakeClientGoPodLister struct {
 	pods []*corev1.Pod
