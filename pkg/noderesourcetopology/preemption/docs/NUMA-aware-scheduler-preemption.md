@@ -306,10 +306,12 @@ the unmodified NRT but rather returns with `Unschedulable` status immediately.
 3. The scheduler profile must enable the NUMA-aware plugin on both
   `PreFilter` and `Filter` extension points (PreFilter is required for  
    PreFilterExtensions to be invoked).
-4. Scheduler-side NRT caching (`OverReserve` or equivalent) must decode and
-  store NUMA placement info on NRT updates. At the moment (subject to change with 
-  future PRs), Passthrough and discardReserved cache modes does not provide
-  placement data.
+4. The cache must expose decoded NUMA placement for preemption dry-run via
+  `GetCachedNUMAPlacementInfo`. **OverReserve** stores pod snapshots at flush
+  time (optionally aligned with podfingerprint). **Passthrough** (cache
+  disabled, `cacheResyncPeriodSeconds: 0`) decodes from live NRT plus a node pod
+  list when `preemptionMode: Enabled` and a pod lister is configured.
+  **DiscardReserved** still does not provide placement data.
 
 **Limitations:**
 
@@ -322,6 +324,7 @@ the unmodified NRT but rather returns with `Unschedulable` status immediately.
 | Best-effort pods without device resources          | Skipped by both filter and preemption simulation                  |
 | Burstable pods                                     | Only non-native (device) resources are considered exclusive       |
 | Foreign pod lands during preemption dry-run before detection | Optimistic post-eviction Filter may succeed; victims can be deleted while the preemptor later stays Pending (`!Fresh` or failed alignment). See [Concurrent updates during preemption dry-run](#concurrent-updates-during-preemption-dry-run). |
+| Passthrough cache with preemption enabled | No reserve overallocation; placement from live NRT + pod lister (not PFP-frozen). Staler NRT/pod skew possible until the next NRT publish. `Fresh` remains true. |
 
 
 ## Performance and reliability considerations
@@ -388,10 +391,10 @@ Filter calls.
 3. **Multi-NUMA policies.** NRT scheduler plugin is designed to support only   
 `single-numa-node`, hence supporting other possible Topology Manager policies 
   would require a different post-eviction simulation model.
-4. **Cache different from overreserve.** NUMA placement is decoded only using the
-Overreserve cache. To support preemption in other cache implementations, need to
-implement `GetCachedNUMAPlacementInfo(nodeName string) *numaplacement.EncodedInfo`
-to return data for processing the dry-run.
+4. **Cache different from overreserve.** NUMA placement decoding is supported by 
+Overreserve and Passthrough caches only, through implemented GetCachedNUMAPlacementInfo.
+to return data for processing the dry-run. For other caches to support the decoding they
+also are required to implement this method.
 
 ## Version history
 
@@ -399,3 +402,4 @@ Major milestones only
 
 - 20260630 initial document: preemption status, container NUMA localities,  
 PreFilter integration, and post-eviction NRT simulation
+- 20261201 announce passthrough cache support for preemption with the limitations
