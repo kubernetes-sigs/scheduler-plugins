@@ -76,7 +76,7 @@ func (dr *DiscardReserved) GetCachedNRTCopy(ctx context.Context, nodeName string
 	return nrt, info
 }
 
-func (dr *DiscardReserved) GetCachedNUMAPlacementInfo(nodeName string) *numaplacement.EncodedInfo {
+func (dr *DiscardReserved) GetCachedNUMAPlacementInfo(_ context.Context, nodeName string) *numaplacement.EncodedInfo {
 	// TODO: implement this to support the preemption feature for this cache
 	return nil
 }
