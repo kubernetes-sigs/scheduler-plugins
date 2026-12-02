@@ -18,6 +18,7 @@ package cache
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	"github.com/go-logr/logr"
@@ -29,7 +30,10 @@ import (
 	"k8s.io/klog/v2"
 
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+
+	apiconfig "sigs.k8s.io/scheduler-plugins/apis/config"
 	"sigs.k8s.io/scheduler-plugins/pkg/noderesourcetopology/logging"
+	"sigs.k8s.io/scheduler-plugins/pkg/noderesourcetopology/podprovider"
 )
 
 // DiscardReserved is intended to solve similiar problem as Overreserve Cache,
@@ -44,19 +48,38 @@ import (
 // - network can be slow
 // - Pod being scheduled after PostBind trigger and before NRT update
 // in those cases DiscardReserved cache will act same as Passthrough cache
+
+// discardReservedPlacementEntry caches decoded numaplacement for one node at one NRT resourceVersion.
+// placement is nil only before the first successful decode attempt for that entry.
+type discardReservedPlacementEntry struct {
+	nrtResourceVersion string
+	placement          *numaplacement.EncodedInfo
+}
+
 type DiscardReserved struct {
 	rMutex         sync.RWMutex
 	reservationMap map[string]map[types.UID]bool // Key is NodeName, value is Pod UID : reserved status
 	client         ctrlclient.Client
+	podLister      podprovider.Lister
+	preemptionMode apiconfig.PreemptionMode
 	lh             logr.Logger
+
+	placementMu     sync.Mutex
+	placementByNode map[string]discardReservedPlacementEntry
 }
 
-func NewDiscardReserved(lh logr.Logger, client ctrlclient.Client) Interface {
-	return &DiscardReserved{
-		client:         client,
-		reservationMap: make(map[string]map[types.UID]bool),
-		lh:             lh,
+func NewDiscardReserved(lh logr.Logger, client ctrlclient.Client, podLister podprovider.Lister, preemptionMode apiconfig.PreemptionMode) (Interface, error) {
+	if podLister == nil {
+		return nil, fmt.Errorf("pod lister is nil")
 	}
+	return &DiscardReserved{
+		client:          client,
+		podLister:       podLister,
+		preemptionMode:  preemptionMode,
+		reservationMap:  make(map[string]map[types.UID]bool),
+		lh:              lh,
+		placementByNode: make(map[string]discardReservedPlacementEntry),
+	}, nil
 }
 
 func (dr *DiscardReserved) GetCachedNRTCopy(ctx context.Context, nodeName string, _ *corev1.Pod) (*topologyv1alpha2.NodeResourceTopology, CachedNRTInfo) {
@@ -73,13 +96,67 @@ func (dr *DiscardReserved) GetCachedNRTCopy(ctx context.Context, nodeName string
 	if err := dr.client.Get(ctx, types.NamespacedName{Name: nodeName}, nrt); err != nil {
 		return nil, info
 	}
+	dr.dropStalePlacement(nodeName, nrt.ResourceVersion)
 	return nrt, info
 }
 
-func (dr *DiscardReserved) GetCachedNUMAPlacementInfo(_ context.Context, nodeName string) *numaplacement.EncodedInfo {
-	// TODO: implement this to support the preemption feature for this cache
-	return nil
+func (dr *DiscardReserved) GetCachedNUMAPlacementInfo(ctx context.Context, nodeName string) *numaplacement.EncodedInfo {
+	nrt := &topologyv1alpha2.NodeResourceTopology{}
+	if err := dr.client.Get(ctx, types.NamespacedName{Name: nodeName}, nrt); err != nil {
+		dr.lh.V(5).Error(err, "cannot get NRT for numaplacement", "node", nodeName)
+		return nil
+	}
+	rv := nrt.ResourceVersion
+
+	dr.placementMu.Lock()
+	defer dr.placementMu.Unlock()
+
+	if placement, ok := dr.cachedPlacementLocked(nodeName, rv); ok {
+		return placement
+	}
+
+	pods, err := dr.podLister.ListByNode(dr.lh, nodeName)
+	if err != nil {
+		dr.lh.V(5).Error(err, "cannot list pods for numaplacement", "node", nodeName)
+		return nil
+	}
+
+	nrtResources := ResourceNamesFromNRT(nrt)
+	podDataList := make([]podData, 0, len(pods))
+	for _, pod := range pods {
+		podDataList = append(podDataList, categorizePodForPreemption(pod, nrtResources))
+	}
+
+	info := getNUMAPlacementInfo(dr.lh, *nrt, podDataList)
+	dr.placementByNode[nodeName] = discardReservedPlacementEntry{
+		nrtResourceVersion: rv,
+		placement:          &info,
+	}
+	return &info
 }
+
+// dropStalePlacement drops the cached placement for a node if the resource version has changed.
+func (dr *DiscardReserved) dropStalePlacement(nodeName, resourceVersion string) {
+	dr.placementMu.Lock()
+	defer dr.placementMu.Unlock()
+
+	entry, ok := dr.placementByNode[nodeName]
+	if !ok || entry.nrtResourceVersion == resourceVersion {
+		return
+	}
+	delete(dr.placementByNode, nodeName)
+}
+
+// cachedPlacementLocked reports whether a decode for nodeName at resourceVersion is cached.
+// Caller must hold placementMu.
+func (dr *DiscardReserved) cachedPlacementLocked(nodeName, resourceVersion string) (*numaplacement.EncodedInfo, bool) {
+	entry, ok := dr.placementByNode[nodeName]
+	if !ok || entry.nrtResourceVersion != resourceVersion || entry.placement == nil {
+		return nil, false
+	}
+	return entry.placement, true
+}
+
 func (dr *DiscardReserved) NodeMaybeOverReserved(nodeName string, pod *corev1.Pod) {}
 func (dr *DiscardReserved) NodeHasForeignPods(nodeName string, pod *corev1.Pod)    {}
 
