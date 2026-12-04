@@ -439,6 +439,7 @@ func TestFlush(t *testing.T) {
 	}
 
 	testPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "assumed", Namespace: "default"},
 		Spec: corev1.PodSpec{
 			Containers: []corev1.Container{
 				{
@@ -457,8 +458,16 @@ func TestFlush(t *testing.T) {
 		},
 	}
 
+	terminatedPod := testPod.DeepCopy()
+	terminatedPod.Name = "terminated"
+
 	nrtCache.ReserveNodeResources("node1", testPod)
 	nrtCache.NodeMaybeOverReserved("node1", testPod)
+	nrtCache.RemoveAssumedPodOnTermination("node1", terminatedPod)
+	withTerminatedBeforeFlush := nrtCache.nodesWithTerminatedPods.Len()
+	if withTerminatedBeforeFlush != 1 {
+		t.Fatalf("expected 1 terminated pod, got %d", withTerminatedBeforeFlush)
+	}
 
 	expectedNodeTopology := &topologyv1alpha2.NodeResourceTopology{
 		ObjectMeta:       metav1.ObjectMeta{Name: "node1"},
@@ -499,15 +508,15 @@ func TestFlush(t *testing.T) {
 	if dirtyNodes.Len() != 0 {
 		t.Errorf("dirty nodes after flush: %v", dirtyNodes)
 	}
-
-	nrtObj, nrtInfo := nrtCache.GetCachedNRTCopy(context.Background(), "node1", testPod)
+	nrtObj, nrtInfo := nrtCache.GetCachedNRTCopy(t.Context(), "node1", testPod)
 	if !reflect.DeepEqual(nrtObj, expectedNodeTopology) {
 		t.Fatalf("unexpected object from cache\ngot: %s\nexpected: %s\n", dumpNRT(nrtObj), dumpNRT(nodeTopologies[0]))
 	}
 
 	expectedNrtInfo := CachedNRTInfo{
-		Fresh:      true,
-		Generation: expectedGen,
+		Fresh:          true,
+		Generation:     expectedGen,
+		Underestimated: false,
 	}
 	if !reflect.DeepEqual(nrtInfo, expectedNrtInfo) {
 		t.Fatalf("unexpected NRT info from cache\ngot: %+v\nexpected: %+v\n", nrtInfo, expectedNrtInfo)
@@ -1984,5 +1993,95 @@ func TestOverresevedGetCachedNRTCopyWithForeignPods(t *testing.T) {
 	}
 	if gotInfo.Fresh {
 		t.Errorf("cached data reported fresh when node has foreign pods")
+	}
+}
+
+func TestRemoveAssumedPodOnTermination(t *testing.T) {
+	const nodeName = "node1"
+
+	pod1 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "cnt",
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("8"),
+							corev1.ResourceMemory: resource.MustParse("16Gi"),
+						},
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("8"),
+							corev1.ResourceMemory: resource.MustParse("16Gi"),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	pod2 := pod1.DeepCopy()
+	pod2.Name = "test2"
+
+	tcases := []struct {
+		description                string
+		targetNode                 string
+		podToReserve               *corev1.Pod
+		podToTerminate             *corev1.Pod
+		expectedClearedAssumed     bool
+		expectedWithTerminatedPods bool
+	}{
+		{
+			description:                "clears assumed overlay without WithTerminatedPods",
+			targetNode:                 nodeName,
+			podToReserve:               pod1,
+			podToTerminate:             pod1,
+			expectedClearedAssumed:     true,
+			expectedWithTerminatedPods: false,
+		},
+		{
+			description:                "marks WithTerminatedPods when not in assumed",
+			targetNode:                 nodeName,
+			podToReserve:               pod2,
+			podToTerminate:             pod1,
+			expectedClearedAssumed:     false,
+			expectedWithTerminatedPods: true,
+		},
+		{
+			description:                "ignores missing nrt node",
+			targetNode:                 "ghost-node",
+			podToTerminate:             pod1,
+			expectedClearedAssumed:     true,
+			expectedWithTerminatedPods: false,
+		},
+	}
+
+	for _, tcase := range tcases {
+		t.Run(tcase.description, func(t *testing.T) {
+			fakeClient, err := tu.NewFakeClient()
+			if err != nil {
+				t.Fatal(err)
+			}
+			nrtCache := mustOverReserve(t, fakeClient, &fakePodLister{})
+			nodeTopologies := makeDefaultTestTopology()
+			for _, obj := range nodeTopologies {
+				nrtCache.TestOnlyUpdateNRT(obj)
+			}
+
+			if tcase.podToReserve != nil {
+				nrtCache.ReserveNodeResources(tcase.targetNode, tcase.podToReserve)
+			}
+
+			nrtCache.RemoveAssumedPodOnTermination(tcase.targetNode, tcase.podToTerminate)
+
+			_, infoAfter := nrtCache.GetCachedNRTCopy(t.Context(), tcase.targetNode, tcase.podToTerminate)
+
+			if tcase.expectedWithTerminatedPods && !infoAfter.Underestimated {
+				t.Fatalf("expected WithTerminatedPods when not in assumed")
+			}
+			if tcase.expectedClearedAssumed && infoAfter.Underestimated {
+				t.Fatalf("expected WithTerminatedPods to be false because pod is in assumed resources")
+			}
+		})
 	}
 }

@@ -92,6 +92,11 @@ type CachedNRTInfo struct {
 	// If true, the data is fresh and ready to be consumed.
 	// If false, the data is stale and the caller need to wait for a future refresh.
 	Fresh bool
+
+	// Underestimated indicates that cached resource availability may be lower
+	// than actual availability. Successful fits remain valid, but failed fits
+	// must not justify preemption until the cache is resynced.
+	Underestimated bool
 }
 
 type Interface interface {
