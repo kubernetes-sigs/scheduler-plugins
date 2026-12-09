@@ -151,7 +151,7 @@ func TestNodeResourceScorePlugin(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			tm := &TopologyMatch{
 				scoreStrategyFunc: test.strategy,
-				nrtCache:          nrtcache.NewPassthrough(testr.New(t), lister),
+				nrtCache:          nrtcache.NewPassthrough(testr.New(t), lister, nil, apiconfig.PreemptionDisabled),
 			}
 
 			for _, req := range test.requests {
@@ -448,7 +448,7 @@ func TestNodeResourceScorePluginLeastNUMA(t *testing.T) {
 
 			tm := &TopologyMatch{
 				scoreStrategyType: apiconfig.LeastNUMANodes,
-				nrtCache:          nrtcache.NewPassthrough(testr.New(t), lister),
+				nrtCache:          nrtcache.NewPassthrough(testr.New(t), lister, nil, apiconfig.PreemptionDisabled),
 			}
 			nodeToScore := make(nodeToScoreMap, len(nodesMap))
 			pod := makePodByResourceLists(tc.podRequests...)
@@ -576,7 +576,7 @@ func TestNodeResourcePartialDataScorePlugin(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			tm := &TopologyMatch{
 				scoreStrategyFunc: test.strategy,
-				nrtCache:          nrtcache.NewPassthrough(testr.New(t), lister),
+				nrtCache:          nrtcache.NewPassthrough(testr.New(t), lister, nil, apiconfig.PreemptionDisabled),
 			}
 
 			for _, req := range test.requests {
