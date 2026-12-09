@@ -20,45 +20,56 @@ import (
 	"context"
 	"testing"
 
+	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/testr"
 	topologyv1alpha2 "github.com/k8stopologyawareschedwg/noderesourcetopology-api/pkg/apis/topology/v1alpha2"
+	"github.com/k8stopologyawareschedwg/noderesourcetopology-api/pkg/apis/topology/v1alpha2/helper/numanode"
 	"github.com/k8stopologyawareschedwg/numaplacement"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	fwk "k8s.io/kube-scheduler/framework"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
+	kubeletconfig "k8s.io/kubernetes/pkg/kubelet/apis/config"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 
 	apiconfig "sigs.k8s.io/scheduler-plugins/apis/config"
 	nrtcache "sigs.k8s.io/scheduler-plugins/pkg/noderesourcetopology/cache"
+	"sigs.k8s.io/scheduler-plugins/pkg/noderesourcetopology/nodeconfig"
+	"sigs.k8s.io/scheduler-plugins/pkg/noderesourcetopology/podprovider"
+	tu "sigs.k8s.io/scheduler-plugins/test/util"
 )
 
-type fakeFilterCache struct {
+// overReserveStubCache is a minimal cache.Interface for Filter preemption tests.
+// It injects NRT and pre-decoded placement as OverReserve would expose after flush,
+// without exercising the OverReserve implementation (see cache/overreserve_test.go).
+type overReserveStubCache struct {
 	nrt               *topologyv1alpha2.NodeResourceTopology
 	numaPlacement     *numaplacement.EncodedInfo
 	maybeOverReserved []string
 }
 
-func (f *fakeFilterCache) GetCachedNRTCopy(_ context.Context, _ string, _ *v1.Pod) (*topologyv1alpha2.NodeResourceTopology, nrtcache.CachedNRTInfo) {
-	if f.nrt == nil {
+func (c *overReserveStubCache) GetCachedNRTCopy(_ context.Context, _ string, _ *v1.Pod) (*topologyv1alpha2.NodeResourceTopology, nrtcache.CachedNRTInfo) {
+	if c.nrt == nil {
 		return nil, nrtcache.CachedNRTInfo{Fresh: true}
 	}
-	return f.nrt.DeepCopy(), nrtcache.CachedNRTInfo{Fresh: true, Generation: 1}
+	return c.nrt.DeepCopy(), nrtcache.CachedNRTInfo{Fresh: true, Generation: 1}
 }
 
-func (f *fakeFilterCache) GetCachedNUMAPlacementInfo(_ string) *numaplacement.EncodedInfo {
-	return f.numaPlacement
+func (c *overReserveStubCache) GetCachedNUMAPlacementInfo(_ context.Context, _ string) *numaplacement.EncodedInfo {
+	return c.numaPlacement
 }
 
-func (f *fakeFilterCache) NodeMaybeOverReserved(nodeName string, _ *v1.Pod) {
-	f.maybeOverReserved = append(f.maybeOverReserved, nodeName)
+func (c *overReserveStubCache) NodeMaybeOverReserved(nodeName string, _ *v1.Pod) {
+	c.maybeOverReserved = append(c.maybeOverReserved, nodeName)
 }
 
-func (f *fakeFilterCache) NodeHasForeignPods(string, *v1.Pod)     {}
-func (f *fakeFilterCache) ReserveNodeResources(string, *v1.Pod)   {}
-func (f *fakeFilterCache) UnreserveNodeResources(string, *v1.Pod) {}
-func (f *fakeFilterCache) PostBind(string, *v1.Pod)               {}
-func (f *fakeFilterCache) Close()                                 {}
+func (c *overReserveStubCache) NodeHasForeignPods(string, *v1.Pod)     {}
+func (c *overReserveStubCache) ReserveNodeResources(string, *v1.Pod)   {}
+func (c *overReserveStubCache) UnreserveNodeResources(string, *v1.Pod) {}
+func (c *overReserveStubCache) PostBind(string, *v1.Pod)               {}
+func (c *overReserveStubCache) Close()                                 {}
 
 func makePodWithQoS(namespace, name, containerName string, qos v1.PodQOSClass, cpu int64, memory string) *v1.Pod {
 	p := &v1.Pod{
@@ -188,6 +199,65 @@ func makeEncodedInfoForPod(pod *v1.Pod, numaNode int) *numaplacement.EncodedInfo
 	return encoded
 }
 
+func applyNUMAPlacementToNRT(t *testing.T, nrt *topologyv1alpha2.NodeResourceTopology, numNUMANodes int, affinities []numaplacement.ContainerAffinity) {
+	t.Helper()
+
+	enc, err := numaplacement.NewEncoder(numNUMANodes, affinities...)
+	if err != nil {
+		t.Fatalf("applyNUMAPlacementToNRT: NewEncoder: %v", err)
+	}
+	pl, err := enc.Result()
+	if err != nil {
+		t.Fatalf("applyNUMAPlacementToNRT: encoder Result: %v", err)
+	}
+
+	metaAttr := topologyv1alpha2.AttributeInfo{
+		Name:  numaplacement.AttributeMetadata,
+		Value: pl.PackMetadata(),
+	}
+	replaced := false
+	for i, attr := range nrt.Attributes {
+		if attr.Name == numaplacement.AttributeMetadata {
+			nrt.Attributes[i] = metaAttr
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		nrt.Attributes = append(nrt.Attributes, metaAttr)
+	}
+
+	for i, zone := range nrt.Zones {
+		numaID, err := numanode.NameToID(zone.Name)
+		if err != nil {
+			continue
+		}
+		vector, ok := pl.Vectors[numaID]
+		if !ok {
+			var filtered []topologyv1alpha2.AttributeInfo
+			for _, attr := range nrt.Zones[i].Attributes {
+				if attr.Name != numaplacement.AttributeVector {
+					filtered = append(filtered, attr)
+				}
+			}
+			nrt.Zones[i].Attributes = filtered
+			continue
+		}
+		vectorAttr := topologyv1alpha2.AttributeInfo{Name: numaplacement.AttributeVector, Value: vector}
+		attrReplaced := false
+		for j, attr := range nrt.Zones[i].Attributes {
+			if attr.Name == numaplacement.AttributeVector {
+				nrt.Zones[i].Attributes[j] = vectorAttr
+				attrReplaced = true
+				break
+			}
+		}
+		if !attrReplaced {
+			nrt.Zones[i].Attributes = append(nrt.Zones[i].Attributes, vectorAttr)
+		}
+	}
+}
+
 func cycleStateWithVictims(t *testing.T, victims ...*v1.Pod) fwk.CycleState {
 	t.Helper()
 	tm := &TopologyMatch{}
@@ -203,153 +273,318 @@ func cycleStateWithVictims(t *testing.T, victims ...*v1.Pod) fwk.CycleState {
 	return cycleState
 }
 
-func TestFilter_PreemptionFlow(t *testing.T) {
+func TestFilterPreemption_OverReserve(t *testing.T) {
 	const nodeName = "node-preempt"
 
 	nrt := makePreemptionNRT(nodeName)
 	node := makeNodeFromNRT(nrt)
 	victim := makeGuaranteedPod("default", "victim", containerName, 4, "1Gi")
 	numaPlacement := makeEncodedInfoForPod(victim, 0)
-
+	victimOtherNS := makeGuaranteedPod("ns-2", "victim2", containerName, 4, "1Gi")
+	nonExclusive0 := makeBestEffortPod("default", "non-exclusive-0", containerName)
+	nonExclusive1 := makeBestEffortPod("default", "non-exclusive-1", containerName)
+	exclusiveVictim := makeGuaranteedPod("default", "exclusive-victim", containerName, 4, "1Gi")
+	placedPod := makeGuaranteedPod("default", "placed-pod", containerName, 2, "512Mi")
+	placementForOtherPod := makeEncodedInfoForPod(placedPod, 0)
 	preemptor := makeGuaranteedPod("default", "preemptor", containerName, 4, "1Gi")
+	preemptorTooLarge := makeGuaranteedPod("default", "too-large", containerName, 8, "1Gi")
 
 	nodeInfo := framework.NewNodeInfo()
 	nodeInfo.SetNode(node)
 
-	t.Run("without preemption (default mode) pod remains unschedulable", func(t *testing.T) {
-		cache := &fakeFilterCache{nrt: nrt, numaPlacement: numaPlacement}
-		tm := TopologyMatch{nrtCache: cache, preemptionMode: apiconfig.PreemptionDisabled}
+	type testCase struct {
+		name                        string
+		preemptionMode              apiconfig.PreemptionMode
+		numaPlacement               *numaplacement.EncodedInfo
+		victims                     []*v1.Pod
+		preemptorPod                *v1.Pod
+		expectStatus                *fwk.Status
+		expectNodeMaybeOverReserved bool
+	}
 
-		status := tm.Filter(context.Background(), framework.NewCycleState(), preemptor, nodeInfo)
-		if !quasiEqualStatus(status, fwk.NewStatus(fwk.Unschedulable, "cannot align container")) {
-			t.Fatalf("expected unschedulable without preemption, got %v", status)
+	tests := []testCase{
+		{
+			name:                        "without preemption pod remains unschedulable",
+			preemptionMode:              apiconfig.PreemptionDisabled,
+			numaPlacement:               numaPlacement,
+			preemptorPod:                preemptor,
+			expectStatus:                fwk.NewStatus(fwk.Unschedulable, "cannot align container"),
+			expectNodeMaybeOverReserved: true,
+		},
+		{
+			name:                        "without preemption victims, pod is unschedulable",
+			preemptionMode:              apiconfig.PreemptionEnabled,
+			numaPlacement:               numaPlacement,
+			preemptorPod:                preemptor,
+			expectStatus:                fwk.NewStatus(fwk.Unschedulable, "cannot align container"),
+			expectNodeMaybeOverReserved: true,
+		},
+		{
+			name:                        "victim eviction makes node schedulable",
+			preemptionMode:              apiconfig.PreemptionEnabled,
+			numaPlacement:               numaPlacement,
+			victims:                     []*v1.Pod{victim},
+			preemptorPod:                preemptor,
+			expectStatus:                nil,
+			expectNodeMaybeOverReserved: false,
+		},
+		{
+			name:                        "victims without NUMA placement preserve normal Filter behavior",
+			preemptionMode:              apiconfig.PreemptionEnabled,
+			victims:                     []*v1.Pod{victim},
+			preemptorPod:                preemptor,
+			expectStatus:                fwk.NewStatus(fwk.Unschedulable, "cannot align container"),
+			expectNodeMaybeOverReserved: false,
+		},
+		{
+			name:                        "preemption disabled preserves normal Filter behavior with victims",
+			preemptionMode:              apiconfig.PreemptionDisabled,
+			numaPlacement:               numaPlacement,
+			victims:                     []*v1.Pod{victim},
+			preemptorPod:                preemptor,
+			expectStatus:                fwk.NewStatus(fwk.Unschedulable, "cannot align container"),
+			expectNodeMaybeOverReserved: true,
+		},
+		{
+			name:                        "eviction simulation failure marks node over-reserved",
+			preemptionMode:              apiconfig.PreemptionEnabled,
+			numaPlacement:               numaPlacement,
+			victims:                     []*v1.Pod{victimOtherNS},
+			preemptorPod:                preemptor,
+			expectStatus:                fwk.NewStatus(fwk.Unschedulable, "eviction simulation in NRT is not possible: missing NUMA mapping"),
+			expectNodeMaybeOverReserved: true,
+		},
+		{
+			name:                        "only non-exclusive victims continue filtering without resync",
+			preemptionMode:              apiconfig.PreemptionEnabled,
+			numaPlacement:               placementForOtherPod,
+			victims:                     []*v1.Pod{nonExclusive0, nonExclusive1},
+			preemptorPod:                preemptor,
+			expectStatus:                fwk.NewStatus(fwk.Unschedulable, "cannot align container"),
+			expectNodeMaybeOverReserved: false,
+		},
+		{
+			name:                        "mixed victims fail eviction simulation and trigger resync",
+			preemptionMode:              apiconfig.PreemptionEnabled,
+			numaPlacement:               placementForOtherPod,
+			victims:                     []*v1.Pod{nonExclusive0, nonExclusive1, exclusiveVictim},
+			preemptorPod:                preemptor,
+			expectStatus:                fwk.NewStatus(fwk.Unschedulable, "eviction simulation in NRT is not possible: missing NUMA mapping"),
+			expectNodeMaybeOverReserved: true,
+		},
+		{
+			name:                        "unschedulable preemptor skips over-reserve marking",
+			preemptionMode:              apiconfig.PreemptionEnabled,
+			numaPlacement:               numaPlacement,
+			victims:                     []*v1.Pod{victim},
+			preemptorPod:                preemptorTooLarge,
+			expectStatus:                fwk.NewStatus(fwk.Unschedulable, "cannot align container"),
+			expectNodeMaybeOverReserved: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := &overReserveStubCache{nrt: nrt, numaPlacement: tc.numaPlacement}
+			tm := TopologyMatch{nrtCache: cache, preemptionMode: tc.preemptionMode}
+
+			var cycleState fwk.CycleState
+			if len(tc.victims) > 0 {
+				cycleState = cycleStateWithVictims(t, tc.victims...)
+			} else {
+				cycleState = framework.NewCycleState()
+			}
+
+			status := tm.Filter(t.Context(), cycleState, tc.preemptorPod, nodeInfo)
+			if !quasiEqualStatus(status, tc.expectStatus) {
+				t.Fatalf("unexpected Filter status: got %v, want %v", status, tc.expectStatus)
+			}
+			nodeMarked := len(cache.maybeOverReserved) == 1 && cache.maybeOverReserved[0] == nodeName
+			if nodeMarked != tc.expectNodeMaybeOverReserved {
+				t.Fatalf("marking the node with MaybeOverreserved does not match the expectations: got %v (%v), want %v", nodeMarked, cache.maybeOverReserved, tc.expectNodeMaybeOverReserved)
+			}
+		})
+	}
+}
+
+type liveCacheTestPodLister struct {
+	pods []*v1.Pod
+}
+
+func (p liveCacheTestPodLister) List(_ logr.Logger, _ labels.Selector) ([]*v1.Pod, error) {
+	return p.pods, nil
+}
+
+func (p liveCacheTestPodLister) ListByNode(_ logr.Logger, nodeName string) ([]*v1.Pod, error) {
+	var out []*v1.Pod
+	for _, pod := range p.pods {
+		if pod.Spec.NodeName == nodeName {
+			out = append(out, pod)
 		}
-		if len(cache.maybeOverReserved) != 1 || cache.maybeOverReserved[0] != nodeName {
-			t.Fatalf("expected node marked over-reserved, got %v", cache.maybeOverReserved)
-		}
-	})
+	}
+	return out, nil
+}
 
-	t.Run("without preemption victims (default mode) pod is unschedulable", func(t *testing.T) {
-		cache := &fakeFilterCache{nrt: nrt, numaPlacement: numaPlacement}
-		tm := TopologyMatch{nrtCache: cache, preemptionMode: apiconfig.PreemptionEnabled}
+func podOnNode(pod *v1.Pod, nodeName string) *v1.Pod {
+	p := pod.DeepCopy()
+	p.Spec.NodeName = nodeName
+	return p
+}
 
-		status := tm.Filter(context.Background(), framework.NewCycleState(), preemptor, nodeInfo)
-		if !quasiEqualStatus(status, fwk.NewStatus(fwk.Unschedulable, "cannot align container")) {
-			t.Fatalf("expected unschedulable without preemption, got %v", status)
-		}
-		if len(cache.maybeOverReserved) != 1 || cache.maybeOverReserved[0] != nodeName {
-			t.Fatalf("expected node marked over-reserved, got %v", cache.maybeOverReserved)
-		}
-	})
+func containerAffinityForPod(pod *v1.Pod, numaNode int) numaplacement.ContainerAffinity {
+	return numaplacement.ContainerAffinity{
+		ID: numaplacement.ContainerID{
+			Namespace:     pod.Namespace,
+			PodName:       pod.Name,
+			ContainerName: pod.Spec.Containers[0].Name,
+		},
+		NUMANode: numaNode,
+	}
+}
 
-	t.Run("victim eviction makes node schedulable", func(t *testing.T) {
-		cache := &fakeFilterCache{nrt: nrt, numaPlacement: numaPlacement}
-		tm := TopologyMatch{nrtCache: cache, preemptionMode: apiconfig.PreemptionEnabled}
-		cycleState := cycleStateWithVictims(t, victim)
+func TestFilterPreemption_DiscardReserved(t *testing.T) {
+	const nodeName = "node-preempt"
 
-		status := tm.Filter(context.Background(), cycleState, preemptor, nodeInfo)
-		if !quasiEqualStatus(status, nil) {
-			t.Fatalf("expected schedulable with victim eviction, got %v", status)
-		}
-		if len(cache.maybeOverReserved) != 0 {
-			t.Fatalf("preemption flow must not mark node over-reserved, got %v", cache.maybeOverReserved)
-		}
-	})
+	node := makeNodeFromNRT(makePreemptionNRT(nodeName))
+	nodeInfo := framework.NewNodeInfo()
+	nodeInfo.SetNode(node)
 
-	t.Run("victims without NUMA placement info preserve the normal Filter behavior - no preemption effect", func(t *testing.T) {
-		cache := &fakeFilterCache{nrt: nrt}
-		tm := TopologyMatch{nrtCache: cache, preemptionMode: apiconfig.PreemptionEnabled}
-		cycleState := cycleStateWithVictims(t, victim)
+	victimOnNode := podOnNode(makeGuaranteedPod("default", "victim", containerName, 4, "1Gi"), nodeName)
+	victimOtherNS := makeGuaranteedPod("ns-2", "victim2", containerName, 4, "1Gi")
+	preemptor := makeGuaranteedPod("default", "preemptor", containerName, 4, "1Gi")
+	reservedPod := makeGuaranteedPod("default", "reserved", containerName, 1, "1Gi")
+	placedPod := podOnNode(makeGuaranteedPod("default", "placed-pod", containerName, 2, "512Mi"), nodeName)
+	nonExclusive0 := podOnNode(makeBestEffortPod("default", "non-exclusive-0", containerName), nodeName)
+	nonExclusive1 := podOnNode(makeBestEffortPod("default", "non-exclusive-1", containerName), nodeName)
 
-		status := tm.Filter(context.Background(), cycleState, preemptor, nodeInfo)
-		if !quasiEqualStatus(status, fwk.NewStatus(fwk.Unschedulable, "cannot align container")) {
-			t.Fatalf("expected unschedulable without NUMA placement info, got %v", status)
-		}
-	})
+	victimPlacement := []numaplacement.ContainerAffinity{containerAffinityForPod(victimOnNode, 0)}
+	placedPodPlacement := []numaplacement.ContainerAffinity{containerAffinityForPod(placedPod, 0)}
 
-	t.Run("preemption mode is disabled, preserve the normal Filter behavior even if eviction seems like a solution - no preemption effect", func(t *testing.T) {
-		cache := &fakeFilterCache{nrt: nrt}
-		tm := TopologyMatch{nrtCache: cache, preemptionMode: apiconfig.PreemptionDisabled}
-		cycleState := cycleStateWithVictims(t, victim)
+	type testCase struct {
+		name                string
+		placementAffinities []numaplacement.ContainerAffinity
+		podsOnNode          []*v1.Pod
+		victims             []*v1.Pod
+		preemptionMode      apiconfig.PreemptionMode
+		reservedPod         *v1.Pod
+		postBindReserved    bool
+		expectStatus        *fwk.Status
+	}
 
-		status := tm.Filter(context.Background(), cycleState, preemptor, nodeInfo)
-		if !quasiEqualStatus(status, fwk.NewStatus(fwk.Unschedulable, "cannot align container")) {
-			t.Fatalf("expected unschedulable without NUMA placement info, got %v", status)
-		}
-	})
+	tests := []testCase{
+		{
+			name:                "victim eviction makes node schedulable",
+			placementAffinities: victimPlacement,
+			podsOnNode:          []*v1.Pod{victimOnNode},
+			victims:             []*v1.Pod{victimOnNode},
+			preemptionMode:      apiconfig.PreemptionEnabled,
+			expectStatus:        nil,
+		},
+		{
+			name:                "active reservation rejects filter before placement",
+			placementAffinities: victimPlacement,
+			podsOnNode:          []*v1.Pod{victimOnNode},
+			victims:             []*v1.Pod{victimOnNode},
+			preemptionMode:      apiconfig.PreemptionEnabled,
+			reservedPod:         reservedPod,
+			expectStatus:        fwk.NewStatus(fwk.Unschedulable, "invalid node topology data"),
+		},
+		{
+			name:                "postbind clears reservation and preemption succeeds",
+			placementAffinities: victimPlacement,
+			podsOnNode:          []*v1.Pod{victimOnNode},
+			victims:             []*v1.Pod{victimOnNode},
+			preemptionMode:      apiconfig.PreemptionEnabled,
+			reservedPod:         reservedPod,
+			postBindReserved:    true,
+			expectStatus:        nil,
+		},
+		{
+			name:                "no pods on node skips eviction simulation",
+			placementAffinities: victimPlacement,
+			podsOnNode:          nil,
+			victims:             []*v1.Pod{victimOnNode},
+			preemptionMode:      apiconfig.PreemptionEnabled,
+			expectStatus:        fwk.NewStatus(fwk.Unschedulable, "cannot align container"),
+		},
+		{
+			name:                "NRT without placement attributes skips eviction simulation",
+			placementAffinities: nil,
+			podsOnNode:          []*v1.Pod{victimOnNode},
+			victims:             []*v1.Pod{victimOnNode},
+			preemptionMode:      apiconfig.PreemptionEnabled,
+			expectStatus:        fwk.NewStatus(fwk.Unschedulable, "cannot align container"),
+		},
+		{
+			name:                "victim missing from decoded placement fails eviction simulation",
+			placementAffinities: victimPlacement,
+			podsOnNode:          []*v1.Pod{victimOnNode},
+			victims:             []*v1.Pod{victimOtherNS},
+			preemptionMode:      apiconfig.PreemptionEnabled,
+			expectStatus:        fwk.NewStatus(fwk.Unschedulable, "eviction simulation in NRT is not possible: missing NUMA mapping"),
+		},
+		{
+			name:                "preemption disabled preserves normal Filter behavior",
+			placementAffinities: victimPlacement,
+			podsOnNode:          []*v1.Pod{victimOnNode},
+			victims:             []*v1.Pod{victimOnNode},
+			preemptionMode:      apiconfig.PreemptionDisabled,
+			expectStatus:        fwk.NewStatus(fwk.Unschedulable, "cannot align container"),
+		},
+		{
+			name:                "only non-exclusive victims continue normal filtering",
+			placementAffinities: placedPodPlacement,
+			podsOnNode:          []*v1.Pod{placedPod, nonExclusive0, nonExclusive1},
+			victims:             []*v1.Pod{nonExclusive0, nonExclusive1},
+			preemptionMode:      apiconfig.PreemptionEnabled,
+			expectStatus:        fwk.NewStatus(fwk.Unschedulable, "cannot align container"),
+		},
+	}
 
-	t.Run("preemption with eviction simulation failure results in unschedulable", func(t *testing.T) {
-		cache := &fakeFilterCache{nrt: nrt, numaPlacement: numaPlacement}
-		tm := TopologyMatch{nrtCache: cache, preemptionMode: apiconfig.PreemptionEnabled}
-		// add a second victim that is not in numa placement info
-		victim2 := makeGuaranteedPod("ns-2", "victim2", containerName, 4, "1Gi")
-		cycleState := cycleStateWithVictims(t, victim2)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			nrt := makePreemptionNRT(nodeName)
+			nrt.Attributes = append(nrt.Attributes, topologyv1alpha2.AttributeInfo{
+				Name:  nodeconfig.AttributePolicy,
+				Value: kubeletconfig.SingleNumaNodeTopologyManagerPolicy,
+			})
+			if tc.placementAffinities != nil {
+				applyNUMAPlacementToNRT(t, nrt, 2, tc.placementAffinities)
+			}
 
-		tooLarge := makeGuaranteedPod("default", "preemptor", containerName, 4, "1Gi")
-		status := tm.Filter(context.Background(), cycleState, tooLarge, nodeInfo)
-		if !quasiEqualStatus(status, fwk.NewStatus(fwk.Unschedulable, "eviction simulation in NRT is not possible: missing NUMA mapping")) {
-			t.Fatalf("expected unschedulable preemptor, got %v", status)
-		}
-		if len(cache.maybeOverReserved) == 0 || cache.maybeOverReserved[0] != nodeName {
-			t.Fatalf("preemption flow must mark node over-reserved on failure, got %v", cache.maybeOverReserved)
-		}
-	})
+			fakeClient, err := tu.NewFakeClient(nrt.DeepCopy())
+			if err != nil {
+				t.Fatalf("NewFakeClient: %v", err)
+			}
 
-	t.Run("preemption with only non-exclusive victims continues filtering without resync", func(t *testing.T) {
-		nonExclusive0 := makeBestEffortPod("default", "non-exclusive-0", containerName)
-		nonExclusive1 := makeBestEffortPod("default", "non-exclusive-1", containerName)
-		placedPod := makeGuaranteedPod("default", "placed-pod", containerName, 2, "512Mi")
-		placementForOtherPod := makeEncodedInfoForPod(placedPod, 0)
+			cacheIface, err := nrtcache.NewDiscardReserved(testr.New(t), fakeClient, liveCacheTestPodLister{pods: tc.podsOnNode}, tc.preemptionMode)
+			if err != nil {
+				t.Fatalf("NewDiscardReserved: %v", err)
+			}
+			cache := cacheIface.(*nrtcache.DiscardReserved)
 
-		cache := &fakeFilterCache{nrt: nrt, numaPlacement: placementForOtherPod}
-		tm := TopologyMatch{nrtCache: cache, preemptionMode: apiconfig.PreemptionEnabled}
-		cycleState := cycleStateWithVictims(t, nonExclusive0, nonExclusive1)
+			if tc.reservedPod != nil {
+				cache.ReserveNodeResources(nodeName, tc.reservedPod)
+				if tc.postBindReserved {
+					cache.PostBind(nodeName, tc.reservedPod)
+				}
+			}
 
-		status := tm.Filter(context.Background(), cycleState, preemptor, nodeInfo)
-		if !quasiEqualStatus(status, fwk.NewStatus(fwk.Unschedulable, "cannot align container")) {
-			t.Fatalf("expected unschedulable preemptor, got %v", status)
-		}
-		if len(cache.maybeOverReserved) != 0 {
-			t.Fatalf("preemption with only non-exclusive victims must not mark node over-reserved, got %v", cache.maybeOverReserved)
-		}
-	})
+			tm := TopologyMatch{nrtCache: cache, preemptionMode: tc.preemptionMode}
 
-	t.Run("preemption with mixed victims fails eviction simulation and triggers resync", func(t *testing.T) {
-		nonExclusive0 := makeBestEffortPod("default", "non-exclusive-0", containerName)
-		nonExclusive1 := makeBestEffortPod("default", "non-exclusive-1", containerName)
-		// exclusive victim is not present in numa placement info, so eviction simulation fails
-		exclusiveVictim := makeGuaranteedPod("default", "exclusive-victim", containerName, 4, "1Gi")
-		// placement info for a different pod on the node satisfies the preemption gate on line 213
-		placedPod := makeGuaranteedPod("default", "placed-pod", containerName, 2, "512Mi")
-		placementForOtherPod := makeEncodedInfoForPod(placedPod, 0)
+			var cycleState fwk.CycleState
+			if len(tc.victims) > 0 {
+				cycleState = cycleStateWithVictims(t, tc.victims...)
+			} else {
+				cycleState = framework.NewCycleState()
+			}
 
-		cache := &fakeFilterCache{nrt: nrt, numaPlacement: placementForOtherPod}
-		tm := TopologyMatch{nrtCache: cache, preemptionMode: apiconfig.PreemptionEnabled}
-		cycleState := cycleStateWithVictims(t, nonExclusive0, nonExclusive1, exclusiveVictim)
-
-		status := tm.Filter(context.Background(), cycleState, preemptor, nodeInfo)
-		if !quasiEqualStatus(status, fwk.NewStatus(fwk.Unschedulable, "eviction simulation in NRT is not possible: missing NUMA mapping")) {
-			t.Fatalf("expected unschedulable preemptor, got %v", status)
-		}
-		if len(cache.maybeOverReserved) != 1 || cache.maybeOverReserved[0] != nodeName {
-			t.Fatalf("preemption flow must mark node over-reserved on eviction simulation failure, got %v", cache.maybeOverReserved)
-		}
-	})
-
-	t.Run("preemption with unschedulable result skips over-reserve marking", func(t *testing.T) {
-		cache := &fakeFilterCache{nrt: nrt, numaPlacement: numaPlacement}
-		tm := TopologyMatch{nrtCache: cache, preemptionMode: apiconfig.PreemptionEnabled}
-		cycleState := cycleStateWithVictims(t, victim)
-
-		tooLarge := makeGuaranteedPod("default", "too-large", containerName, 8, "1Gi")
-		status := tm.Filter(context.Background(), cycleState, tooLarge, nodeInfo)
-		if !quasiEqualStatus(status, fwk.NewStatus(fwk.Unschedulable, "cannot align container")) {
-			t.Fatalf("expected unschedulable preemptor, got %v", status)
-		}
-		if len(cache.maybeOverReserved) != 0 {
-			t.Fatalf("preemption flow must not mark node over-reserved on failure, got %v", cache.maybeOverReserved)
-		}
-	})
+			status := tm.Filter(t.Context(), cycleState, preemptor, nodeInfo)
+			if !quasiEqualStatus(status, tc.expectStatus) {
+				t.Fatalf("unexpected Filter status: got %v, want %v", status, tc.expectStatus)
+			}
+		})
+	}
 }
 
 func TestGetVictimPods(t *testing.T) {

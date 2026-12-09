@@ -53,7 +53,15 @@ func initNodeTopologyInformer(ctx context.Context, lh logr.Logger,
 	}
 
 	if tcfg.DiscardReservedNodes {
-		return nrtcache.NewDiscardReserved(lh.WithName(logging.SubsystemNRTCache), client), nil
+		preemptionMode := getPreemptionMode(lh, tcfg)
+		_, podLister, err := podprovider.NewFromHandle(lh, handle, tcfg.Cache)
+		if err != nil {
+			return nil, err
+		}
+		if preemptionMode == apiconfig.PreemptionEnabled {
+			lh.V(3).Info("discardreserved cache: pod lister enabled for NUMA preemption")
+		}
+		return nrtcache.NewDiscardReserved(lh.WithName(logging.SubsystemNRTCache), client, podLister, preemptionMode)
 	}
 
 	if tcfg.CacheResyncPeriodSeconds <= 0 {
