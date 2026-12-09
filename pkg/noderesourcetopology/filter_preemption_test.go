@@ -20,17 +20,25 @@ import (
 	"context"
 	"testing"
 
+	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/testr"
 	topologyv1alpha2 "github.com/k8stopologyawareschedwg/noderesourcetopology-api/pkg/apis/topology/v1alpha2"
+	"github.com/k8stopologyawareschedwg/noderesourcetopology-api/pkg/apis/topology/v1alpha2/helper/numanode"
 	"github.com/k8stopologyawareschedwg/numaplacement"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	fwk "k8s.io/kube-scheduler/framework"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
+	kubeletconfig "k8s.io/kubernetes/pkg/kubelet/apis/config"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 
 	apiconfig "sigs.k8s.io/scheduler-plugins/apis/config"
 	nrtcache "sigs.k8s.io/scheduler-plugins/pkg/noderesourcetopology/cache"
+	"sigs.k8s.io/scheduler-plugins/pkg/noderesourcetopology/nodeconfig"
+	"sigs.k8s.io/scheduler-plugins/pkg/noderesourcetopology/podprovider"
+	tu "sigs.k8s.io/scheduler-plugins/test/util"
 )
 
 // overReserveStubCache is a minimal cache.Interface for Filter preemption tests.
@@ -191,6 +199,65 @@ func makeEncodedInfoForPod(pod *v1.Pod, numaNode int) *numaplacement.EncodedInfo
 	return encoded
 }
 
+func applyNUMAPlacementToNRT(t *testing.T, nrt *topologyv1alpha2.NodeResourceTopology, numNUMANodes int, affinities []numaplacement.ContainerAffinity) {
+	t.Helper()
+
+	enc, err := numaplacement.NewEncoder(numNUMANodes, affinities...)
+	if err != nil {
+		t.Fatalf("applyNUMAPlacementToNRT: NewEncoder: %v", err)
+	}
+	pl, err := enc.Result()
+	if err != nil {
+		t.Fatalf("applyNUMAPlacementToNRT: encoder Result: %v", err)
+	}
+
+	metaAttr := topologyv1alpha2.AttributeInfo{
+		Name:  numaplacement.AttributeMetadata,
+		Value: pl.PackMetadata(),
+	}
+	replaced := false
+	for i, attr := range nrt.Attributes {
+		if attr.Name == numaplacement.AttributeMetadata {
+			nrt.Attributes[i] = metaAttr
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		nrt.Attributes = append(nrt.Attributes, metaAttr)
+	}
+
+	for i, zone := range nrt.Zones {
+		numaID, err := numanode.NameToID(zone.Name)
+		if err != nil {
+			continue
+		}
+		vector, ok := pl.Vectors[numaID]
+		if !ok {
+			var filtered []topologyv1alpha2.AttributeInfo
+			for _, attr := range nrt.Zones[i].Attributes {
+				if attr.Name != numaplacement.AttributeVector {
+					filtered = append(filtered, attr)
+				}
+			}
+			nrt.Zones[i].Attributes = filtered
+			continue
+		}
+		vectorAttr := topologyv1alpha2.AttributeInfo{Name: numaplacement.AttributeVector, Value: vector}
+		attrReplaced := false
+		for j, attr := range nrt.Zones[i].Attributes {
+			if attr.Name == numaplacement.AttributeVector {
+				nrt.Zones[i].Attributes[j] = vectorAttr
+				attrReplaced = true
+				break
+			}
+		}
+		if !attrReplaced {
+			nrt.Zones[i].Attributes = append(nrt.Zones[i].Attributes, vectorAttr)
+		}
+	}
+}
+
 func cycleStateWithVictims(t *testing.T, victims ...*v1.Pod) fwk.CycleState {
 	t.Helper()
 	tm := &TopologyMatch{}
@@ -335,6 +402,154 @@ func TestFilterPreemption_OverReserve(t *testing.T) {
 			nodeMarked := len(cache.maybeOverReserved) == 1 && cache.maybeOverReserved[0] == nodeName
 			if nodeMarked != tc.expectNodeMaybeOverReserved {
 				t.Fatalf("marking the node with MaybeOverreserved does not match the expectations: got %v (%v), want %v", nodeMarked, cache.maybeOverReserved, tc.expectNodeMaybeOverReserved)
+			}
+		})
+	}
+}
+
+type passthroughTestPodLister struct {
+	pods []*v1.Pod
+}
+
+func (p passthroughTestPodLister) List(_ logr.Logger, _ labels.Selector) ([]*v1.Pod, error) {
+	return p.pods, nil
+}
+
+func (p passthroughTestPodLister) ListByNode(_ logr.Logger, nodeName string) ([]*v1.Pod, error) {
+	var out []*v1.Pod
+	for _, pod := range p.pods {
+		if pod.Spec.NodeName == nodeName {
+			out = append(out, pod)
+		}
+	}
+	return out, nil
+}
+
+func podOnNode(pod *v1.Pod, nodeName string) *v1.Pod {
+	p := pod.DeepCopy()
+	p.Spec.NodeName = nodeName
+	return p
+}
+
+func containerAffinityForPod(pod *v1.Pod, numaNode int) numaplacement.ContainerAffinity {
+	return numaplacement.ContainerAffinity{
+		ID: numaplacement.ContainerID{
+			Namespace:     pod.Namespace,
+			PodName:       pod.Name,
+			ContainerName: pod.Spec.Containers[0].Name,
+		},
+		NUMANode: numaNode,
+	}
+}
+
+func TestFilterPreemption_Passthrough(t *testing.T) {
+	const nodeName = "node-preempt"
+
+	node := makeNodeFromNRT(makePreemptionNRT(nodeName))
+	nodeInfo := framework.NewNodeInfo()
+	nodeInfo.SetNode(node)
+
+	victimOnNode := podOnNode(makeGuaranteedPod("default", "victim", containerName, 4, "1Gi"), nodeName)
+	victimOtherNS := makeGuaranteedPod("ns-2", "victim2", containerName, 4, "1Gi")
+	preemptor := makeGuaranteedPod("default", "preemptor", containerName, 4, "1Gi")
+	placedPod := podOnNode(makeGuaranteedPod("default", "placed-pod", containerName, 2, "512Mi"), nodeName)
+	nonExclusive0 := podOnNode(makeBestEffortPod("default", "non-exclusive-0", containerName), nodeName)
+	nonExclusive1 := podOnNode(makeBestEffortPod("default", "non-exclusive-1", containerName), nodeName)
+
+	victimPlacement := []numaplacement.ContainerAffinity{containerAffinityForPod(victimOnNode, 0)}
+	placedPodPlacement := []numaplacement.ContainerAffinity{containerAffinityForPod(placedPod, 0)}
+
+	type testCase struct {
+		name                string
+		placementAffinities []numaplacement.ContainerAffinity
+		podsOnNode          []*v1.Pod
+		victims             []*v1.Pod
+		preemptionMode      apiconfig.PreemptionMode
+		expectStatus        *fwk.Status
+	}
+
+	tests := []testCase{
+		{
+			name:                "victim eviction makes node schedulable",
+			placementAffinities: victimPlacement,
+			podsOnNode:          []*v1.Pod{victimOnNode},
+			victims:             []*v1.Pod{victimOnNode},
+			preemptionMode:      apiconfig.PreemptionEnabled,
+			expectStatus:        nil,
+		},
+		{
+			name:                "no pods on node skips eviction simulation",
+			placementAffinities: victimPlacement,
+			podsOnNode:          nil,
+			victims:             []*v1.Pod{victimOnNode},
+			preemptionMode:      apiconfig.PreemptionEnabled,
+			expectStatus:        fwk.NewStatus(fwk.Unschedulable, "cannot align container"),
+		},
+		{
+			name:                "NRT without placement attributes skips eviction simulation",
+			placementAffinities: nil,
+			podsOnNode:          []*v1.Pod{victimOnNode},
+			victims:             []*v1.Pod{victimOnNode},
+			preemptionMode:      apiconfig.PreemptionEnabled,
+			expectStatus:        fwk.NewStatus(fwk.Unschedulable, "cannot align container"),
+		},
+		{
+			name:                "victim missing from decoded placement fails eviction simulation",
+			placementAffinities: victimPlacement,
+			podsOnNode:          []*v1.Pod{victimOnNode},
+			victims:             []*v1.Pod{victimOtherNS},
+			preemptionMode:      apiconfig.PreemptionEnabled,
+			expectStatus:        fwk.NewStatus(fwk.Unschedulable, "eviction simulation in NRT is not possible: missing NUMA mapping"),
+		},
+		{
+			name:                "preemption disabled preserves normal Filter behavior",
+			placementAffinities: victimPlacement,
+			podsOnNode:          []*v1.Pod{victimOnNode},
+			victims:             []*v1.Pod{victimOnNode},
+			preemptionMode:      apiconfig.PreemptionDisabled,
+			expectStatus:        fwk.NewStatus(fwk.Unschedulable, "cannot align container"),
+		},
+		{
+			name:                "only non-exclusive victims continue normal filtering",
+			placementAffinities: placedPodPlacement,
+			podsOnNode:          []*v1.Pod{placedPod, nonExclusive0, nonExclusive1},
+			victims:             []*v1.Pod{nonExclusive0, nonExclusive1},
+			preemptionMode:      apiconfig.PreemptionEnabled,
+			expectStatus:        fwk.NewStatus(fwk.Unschedulable, "cannot align container"),
+		},
+	}
+
+	var _ podprovider.Lister = passthroughTestPodLister{}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			nrt := makePreemptionNRT(nodeName)
+			nrt.Attributes = append(nrt.Attributes, topologyv1alpha2.AttributeInfo{
+				Name:  nodeconfig.AttributePolicy,
+				Value: kubeletconfig.SingleNumaNodeTopologyManagerPolicy,
+			})
+			if tc.placementAffinities != nil {
+				applyNUMAPlacementToNRT(t, nrt, 2, tc.placementAffinities)
+			}
+
+			fakeClient, err := tu.NewFakeClient(nrt.DeepCopy())
+			if err != nil {
+				t.Fatalf("NewFakeClient: %v", err)
+			}
+
+			cache := nrtcache.NewPassthrough(testr.New(t), fakeClient, passthroughTestPodLister{pods: tc.podsOnNode}, tc.preemptionMode)
+			tm := TopologyMatch{nrtCache: cache, preemptionMode: tc.preemptionMode}
+
+			var cycleState fwk.CycleState
+			if len(tc.victims) > 0 {
+				cycleState = cycleStateWithVictims(t, tc.victims...)
+			} else {
+				cycleState = framework.NewCycleState()
+			}
+
+			status := tm.Filter(t.Context(), cycleState, preemptor, nodeInfo)
+			if !quasiEqualStatus(status, tc.expectStatus) {
+				t.Fatalf("unexpected Filter status: got %v, want %v", status, tc.expectStatus)
 			}
 		})
 	}
