@@ -57,7 +57,16 @@ func initNodeTopologyInformer(ctx context.Context, lh logr.Logger,
 	}
 
 	if tcfg.CacheResyncPeriodSeconds <= 0 {
-		return nrtcache.NewPassthrough(lh.WithName(logging.SubsystemNRTCache), client), nil
+		preemptionMode := getPreemptionMode(lh, tcfg)
+		var podLister podprovider.Lister
+		if preemptionMode == apiconfig.PreemptionEnabled {
+			_, podLister, err = podprovider.NewFromHandle(lh, handle, tcfg.Cache)
+			if err != nil {
+				return nil, err
+			}
+			lh.V(3).Info("passthrough cache: pod lister enabled for NUMA preemption")
+		}
+		return nrtcache.NewPassthrough(lh.WithName(logging.SubsystemNRTCache), client, podLister, preemptionMode), nil
 	}
 
 	podSharedInformer, podLister, err := podprovider.NewFromHandle(lh, handle, tcfg.Cache)
