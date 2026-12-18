@@ -101,14 +101,18 @@ func NewFromHandle(lh logr.Logger, handle fwk.Handle, cacheConf *apiconfig.NodeR
 	if !dedicated {
 		podHandle := handle.SharedInformerFactory().Core().V1().Pods() // shortcut
 		podInformer := podHandle.Informer()
+		indexer := podInformer.GetIndexer()
 		if err := podInformer.AddIndexers(cache.Indexers{
 			PodNodeNameIndex: PodNodeNameIndexFunc,
 		}); err != nil {
-			return nil, nil, fmt.Errorf("add pod node name indexer: %w", err)
+			// Another scheduler profile can already have registered this index.
+			if _, lookupErr := indexer.IndexKeys(PodNodeNameIndex, ""); lookupErr != nil || podInformer.IsStopped() {
+				return nil, nil, fmt.Errorf("add pod node name indexer: %w", err)
+			}
 		}
 		return podInformer, &filteredLister{
 			lister:  podHandle.Lister(),
-			indexer: podInformer.GetIndexer(),
+			indexer: indexer,
 			filter:  IsPodRelevantShared,
 		}, nil
 	}
