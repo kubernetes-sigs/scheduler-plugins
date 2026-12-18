@@ -2,6 +2,16 @@ apiVersion: v1
 entries:
   scheduler-plugins:
   - apiVersion: v2
+    appVersion: 0.36.8
+    created: "2026-12-18T15:35:11.577856-08:00"
+    description: deploy scheduler plugin as a second scheduler in cluster
+    digest: e60895082c97191bc10762563d8f5696be6d881e0e78a5077c22e02fb3f099a5
+    name: scheduler-plugins
+    type: application
+    urls:
+    - https://github.com/kubernetes-sigs/scheduler-plugins/releases/download/v0.36.8/scheduler-plugins-0.36.8.tgz
+    version: 0.36.8
+  - apiVersion: v2
     appVersion: 0.35.7
     created: "2026-09-08T10:10:29.669444-07:00"
     description: deploy scheduler plugin as a second scheduler in cluster
@@ -81,4 +91,4 @@ entries:
     urls:
     - https://github.com/kubernetes-sigs/scheduler-plugins/releases/download/v0.28.9/scheduler-plugins-0.28.9.tgz
     version: 0.28.8
-generated: "2026-09-08T10:10:29.65898-07:00"
+generated: "2026-12-18T15:35:11.575951-08:00"
