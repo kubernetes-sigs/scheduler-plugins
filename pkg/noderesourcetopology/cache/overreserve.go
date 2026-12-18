@@ -61,18 +61,19 @@ type OverReserve struct {
 	assumedResources map[string]*resourceStore // nodeName -> resourceStore
 	// nodesMaybeOverreserved counts how many times a node is filtered out. This is used as trigger condition to try
 	// to resync nodes. See The documentation of Resync() below for more details.
-	nodesMaybeOverreserved counter
-	nodesWithForeignPods   counter
-	nodesWithAttrUpdate    counter
-	nodesNewlyAdded        counter
-	podLister              podprovider.Lister
-	resyncMethod           apiconfig.CacheResyncMethod
-	resyncScope            apiconfig.CacheResyncScope
-	preemptionMode         apiconfig.PreemptionMode
-	nrtUpdateCh            chan NRTEvent
-	watchCancel            context.CancelFunc
-	nrtWatcher             *Watcher
-	closeOnce              sync.Once
+	nodesMaybeOverreserved  counter
+	nodesWithForeignPods    counter
+	nodesWithTerminatedPods counter
+	nodesWithAttrUpdate     counter
+	nodesNewlyAdded         counter
+	podLister               podprovider.Lister
+	resyncMethod            apiconfig.CacheResyncMethod
+	resyncScope             apiconfig.CacheResyncScope
+	preemptionMode          apiconfig.PreemptionMode
+	nrtUpdateCh             chan NRTEvent
+	watchCancel             context.CancelFunc
+	nrtWatcher              *Watcher
+	closeOnce               sync.Once
 }
 
 func NewOverReserve(
@@ -98,20 +99,21 @@ func NewOverReserve(
 	lh.V(2).Info("initializing", "noderesourcetopologies", len(nrtObjs.Items), "method", resyncMethod, "scope", resyncScope)
 	watcherCtx, watchCancel := context.WithCancel(ctx)
 	obj := &OverReserve{
-		lh:                     lh,
-		client:                 client,
-		nrts:                   newNrtStore(lh, nrtObjs.Items),
-		nrtResNames:            newNrtResourcesStore(nrtObjs.Items),
-		assumedResources:       make(map[string]*resourceStore),
-		nodesMaybeOverreserved: newCounter(),
-		nodesWithForeignPods:   newCounter(),
-		nodesWithAttrUpdate:    newCounter(),
-		nodesNewlyAdded:        newCounter(),
-		nrtUpdateCh:            make(chan NRTEvent, defaultMaxNRTUpdates),
-		podLister:              podLister,
-		resyncMethod:           resyncMethod,
-		preemptionMode:         preemptionMode,
-		watchCancel:            watchCancel,
+		lh:                      lh,
+		client:                  client,
+		nrts:                    newNrtStore(lh, nrtObjs.Items),
+		nrtResNames:             newNrtResourcesStore(nrtObjs.Items),
+		assumedResources:        make(map[string]*resourceStore),
+		nodesMaybeOverreserved:  newCounter(),
+		nodesWithForeignPods:    newCounter(),
+		nodesWithTerminatedPods: newCounter(),
+		nodesWithAttrUpdate:     newCounter(),
+		nodesNewlyAdded:         newCounter(),
+		nrtUpdateCh:             make(chan NRTEvent, defaultMaxNRTUpdates),
+		podLister:               podLister,
+		resyncMethod:            resyncMethod,
+		preemptionMode:          preemptionMode,
+		watchCancel:             watchCancel,
 	}
 
 	if resyncScope == apiconfig.CacheResyncScopeAll {
@@ -133,6 +135,7 @@ func (ov *OverReserve) GetCachedNRTCopy(ctx context.Context, nodeName string, po
 	}
 
 	info.Fresh = true
+	info.Underestimated = ov.nodesWithTerminatedPods.IsSet(nodeName)
 	nrt := ov.nrts.GetNRTCopyByNodeName(nodeName)
 	if nrt == nil {
 		return nil, info
@@ -213,6 +216,33 @@ func (ov *OverReserve) UnreserveNodeResources(nodeName string, pod *corev1.Pod) 
 
 func (ov *OverReserve) PostBind(nodeName string, pod *corev1.Pod) {}
 
+// RemoveAssumedPodOnTermination handles deletion of an own pod that requested
+// exclusive resources: if the pod is still tracked in assumedResources, clear that overlay,
+// otherwise mark the node WithTerminatedPods.
+func (ov *OverReserve) RemoveAssumedPodOnTermination(nodeName string, pod *corev1.Pod) {
+	lh := ov.lh.WithValues(logging.KeyPod, klog.KObj(pod), logging.KeyPodUID, logging.PodUID(pod), logging.KeyNode, nodeName)
+	ov.lock.Lock()
+	defer ov.lock.Unlock()
+
+	if !ov.nrts.Contains(nodeName) {
+		lh.V(5).Info("ignoring terminated pod without node entry", "nrtinfo", "missing")
+		return
+	}
+
+	had := false
+	if nodeAssumedResources, ok := ov.assumedResources[nodeName]; ok {
+		had = nodeAssumedResources.DeletePod(pod)
+	}
+
+	if had {
+		lh.V(2).Info("cleared assumed resources for terminated pod")
+		return
+	}
+
+	val := ov.nodesWithTerminatedPods.Incr(nodeName)
+	lh.V(2).Info("terminated pod not in assumed; mark node WithTerminatedPods until resync", "count", val)
+}
+
 // Close is safe to call multiple times and concurrently: sync.Once
 // guarantees the shutdown sequence runs exactly once and it is then idempotent
 func (ov *OverReserve) Close() {
@@ -271,6 +301,9 @@ func (ov *OverReserve) GetDesyncedNodes(lh logr.Logger) DesyncedNodes {
 	// still correct.
 	nodes := ov.nodesWithForeignPods.Clone()
 	foreignCount := nodes.Len()
+	for _, node := range ov.nodesWithTerminatedPods.Keys() {
+		nodes.Incr(node)
+	}
 
 	for _, node := range ov.nodesMaybeOverreserved.Keys() {
 		nodes.Incr(node)
@@ -287,7 +320,10 @@ func (ov *OverReserve) GetDesyncedNodes(lh logr.Logger) DesyncedNodes {
 		NewlyAdded:        newlyAddedNodes.Keys(),
 	}
 	if dn.Len() > 0 {
-		lh.V(4).Info("desynced nodes", "foreignCount", foreignCount, "stats", dn.String())
+		lh.V(4).Info("desynced nodes",
+			"foreignCount", foreignCount,
+			"terminated", ov.nodesWithTerminatedPods.Len(),
+			"stats", dn.String())
 	}
 	return dn
 
@@ -435,6 +471,7 @@ func (ov *OverReserve) FlushNodes(lh logr.Logger, nrtUpdates ...nrtUpdate) uint6
 		delete(ov.assumedResources, nrtUpdate.nrt.Name)
 		ov.nodesMaybeOverreserved.Delete(nrtUpdate.nrt.Name)
 		ov.nodesWithForeignPods.Delete(nrtUpdate.nrt.Name)
+		ov.nodesWithTerminatedPods.Delete(nrtUpdate.nrt.Name)
 		ov.nodesWithAttrUpdate.Delete(nrtUpdate.nrt.Name)
 		ov.nodesNewlyAdded.Delete(nrtUpdate.nrt.Name)
 	}
