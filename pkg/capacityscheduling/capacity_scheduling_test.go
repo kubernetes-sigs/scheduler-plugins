@@ -34,6 +34,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/events"
 	extenderv1 "k8s.io/kube-scheduler/extender/v1"
+	schedcache "k8s.io/kubernetes/pkg/scheduler/backend/cache"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/defaultbinder"
 	plfeature "k8s.io/kubernetes/pkg/scheduler/framework/plugins/feature"
@@ -236,7 +237,7 @@ func TestPostFilter(t *testing.T) {
 				},
 			},
 			wantResult: framework.NewPostFilterResultWithNominatedNode("node-a"),
-			wantStatus: fwk.NewStatus(fwk.Success),
+			wantStatus: fwk.NewStatus(fwk.Success, "found a potential placement for pod on node node-a, preempting 1 victims"),
 		},
 		{
 			name: "cross-namespace preemption",
@@ -277,7 +278,7 @@ func TestPostFilter(t *testing.T) {
 				},
 			},
 			wantResult: framework.NewPostFilterResultWithNominatedNode("node-a"),
-			wantStatus: fwk.NewStatus(fwk.Success),
+			wantStatus: fwk.NewStatus(fwk.Success, "found a potential placement for pod on node node-a, preempting 1 victims"),
 		},
 		{
 			name: "without elasticQuotas",
@@ -293,7 +294,7 @@ func TestPostFilter(t *testing.T) {
 			filteredNodesReader: makeUnschedulableNodeStatusReader(),
 			elasticQuotas:       map[string]*ElasticQuotaInfo{},
 			wantResult:          framework.NewPostFilterResultWithNominatedNode("node-a"),
-			wantStatus:          fwk.NewStatus(fwk.Success),
+			wantStatus:          fwk.NewStatus(fwk.Success, "found a potential placement for pod on node node-a, preempting 1 victims"),
 		},
 	}
 
@@ -318,6 +319,7 @@ func TestPostFilter(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
+			snapshot := schedcache.NewSnapshot(tt.existPods, tt.nodes)
 			fwk, err := tf.NewFramework(
 				ctx,
 				registeredPlugins,
@@ -326,7 +328,8 @@ func TestPostFilter(t *testing.T) {
 				frameworkruntime.WithEventRecorder(&events.FakeRecorder{}),
 				frameworkruntime.WithInformerFactory(informerFactory),
 				frameworkruntime.WithPodNominator(testutil.NewPodNominator(informerFactory.Core().V1().Pods().Lister())),
-				frameworkruntime.WithSnapshotSharedLister(testutil.NewFakeSharedLister(tt.existPods, tt.nodes)),
+				frameworkruntime.WithSnapshotSharedLister(snapshot),
+				frameworkruntime.WithMutableSnapshotLister(snapshot),
 				frameworkruntime.WithWaitingPods(frameworkruntime.NewWaitingPodsMap()),
 				frameworkruntime.WithPodsInPreBind(frameworkruntime.NewPodsInPreBindMap()),
 			)
@@ -725,6 +728,7 @@ func TestDryRunPreemption(t *testing.T) {
 			cs := clientsetfake.NewSimpleClientset()
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
+			snapshot := schedcache.NewSnapshot(tt.pods, tt.nodes)
 			fwk, err := tf.NewFramework(
 				ctx,
 				registeredPlugins,
@@ -732,7 +736,8 @@ func TestDryRunPreemption(t *testing.T) {
 				frameworkruntime.WithClientSet(cs),
 				frameworkruntime.WithEventRecorder(&events.FakeRecorder{}),
 				frameworkruntime.WithPodNominator(testutil.NewPodNominator(nil)),
-				frameworkruntime.WithSnapshotSharedLister(testutil.NewFakeSharedLister(tt.pods, tt.nodes)),
+				frameworkruntime.WithSnapshotSharedLister(snapshot),
+				frameworkruntime.WithMutableSnapshotLister(snapshot),
 				frameworkruntime.WithInformerFactory(informers.NewSharedInformerFactory(cs, 0)),
 			)
 			if err != nil {
