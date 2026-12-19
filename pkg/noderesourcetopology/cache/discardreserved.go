@@ -59,10 +59,10 @@ func NewDiscardReserved(lh logr.Logger, client ctrlclient.Client) Interface {
 	}
 }
 
-func (pt *DiscardReserved) GetCachedNRTCopy(ctx context.Context, nodeName string, _ *corev1.Pod) (*topologyv1alpha2.NodeResourceTopology, CachedNRTInfo) {
-	pt.rMutex.RLock()
-	defer pt.rMutex.RUnlock()
-	if t, ok := pt.reservationMap[nodeName]; ok {
+func (dr *DiscardReserved) GetCachedNRTCopy(ctx context.Context, nodeName string, _ *corev1.Pod) (*topologyv1alpha2.NodeResourceTopology, CachedNRTInfo) {
+	dr.rMutex.RLock()
+	defer dr.rMutex.RUnlock()
+	if t, ok := dr.reservationMap[nodeName]; ok {
 		if len(t) > 0 {
 			return nil, CachedNRTInfo{}
 		}
@@ -70,48 +70,48 @@ func (pt *DiscardReserved) GetCachedNRTCopy(ctx context.Context, nodeName string
 
 	info := CachedNRTInfo{Fresh: true}
 	nrt := &topologyv1alpha2.NodeResourceTopology{}
-	if err := pt.client.Get(ctx, types.NamespacedName{Name: nodeName}, nrt); err != nil {
+	if err := dr.client.Get(ctx, types.NamespacedName{Name: nodeName}, nrt); err != nil {
 		return nil, info
 	}
 	return nrt, info
 }
 
-func (pt *DiscardReserved) GetCachedNUMAPlacementInfo(nodeName string) *numaplacement.EncodedInfo {
+func (dr *DiscardReserved) GetCachedNUMAPlacementInfo(_ context.Context, nodeName string) *numaplacement.EncodedInfo {
 	// TODO: implement this to support the preemption feature for this cache
 	return nil
 }
-func (pt *DiscardReserved) NodeMaybeOverReserved(nodeName string, pod *corev1.Pod) {}
-func (pt *DiscardReserved) NodeHasForeignPods(nodeName string, pod *corev1.Pod)    {}
+func (dr *DiscardReserved) NodeMaybeOverReserved(nodeName string, pod *corev1.Pod) {}
+func (dr *DiscardReserved) NodeHasForeignPods(nodeName string, pod *corev1.Pod)    {}
 
-func (pt *DiscardReserved) ReserveNodeResources(nodeName string, pod *corev1.Pod) {
-	pt.lh.V(5).Info("NRT Reserve", logging.KeyPod, klog.KObj(pod), logging.KeyPodUID, logging.PodUID(pod), logging.KeyNode, nodeName)
-	pt.rMutex.Lock()
-	defer pt.rMutex.Unlock()
+func (dr *DiscardReserved) ReserveNodeResources(nodeName string, pod *corev1.Pod) {
+	dr.lh.V(5).Info("NRT Reserve", logging.KeyPod, klog.KObj(pod), logging.KeyPodUID, logging.PodUID(pod), logging.KeyNode, nodeName)
+	dr.rMutex.Lock()
+	defer dr.rMutex.Unlock()
 
-	if pt.reservationMap[nodeName] == nil {
-		pt.reservationMap[nodeName] = make(map[types.UID]bool)
+	if dr.reservationMap[nodeName] == nil {
+		dr.reservationMap[nodeName] = make(map[types.UID]bool)
 	}
-	pt.reservationMap[nodeName][pod.GetUID()] = true
+	dr.reservationMap[nodeName][pod.GetUID()] = true
 }
 
-func (pt *DiscardReserved) UnreserveNodeResources(nodeName string, pod *corev1.Pod) {
-	pt.lh.V(5).Info("NRT Unreserve", logging.KeyPod, klog.KObj(pod), logging.KeyPodUID, logging.PodUID(pod), logging.KeyNode, nodeName)
+func (dr *DiscardReserved) UnreserveNodeResources(nodeName string, pod *corev1.Pod) {
+	dr.lh.V(5).Info("NRT Unreserve", logging.KeyPod, klog.KObj(pod), logging.KeyPodUID, logging.PodUID(pod), logging.KeyNode, nodeName)
 
-	pt.removeReservationForNode(nodeName, pod)
+	dr.removeReservationForNode(nodeName, pod)
 }
 
 // PostBind is invoked to cleanup reservationMap
-func (pt *DiscardReserved) PostBind(nodeName string, pod *corev1.Pod) {
-	pt.lh.V(5).Info("NRT PostBind", logging.KeyPod, klog.KObj(pod), logging.KeyPodUID, logging.PodUID(pod), logging.KeyNode, nodeName)
+func (dr *DiscardReserved) PostBind(nodeName string, pod *corev1.Pod) {
+	dr.lh.V(5).Info("NRT PostBind", logging.KeyPod, klog.KObj(pod), logging.KeyPodUID, logging.PodUID(pod), logging.KeyNode, nodeName)
 
-	pt.removeReservationForNode(nodeName, pod)
+	dr.removeReservationForNode(nodeName, pod)
 }
 
-func (pt *DiscardReserved) Close() {}
+func (dr *DiscardReserved) Close() {}
 
-func (pt *DiscardReserved) removeReservationForNode(nodeName string, pod *corev1.Pod) {
-	pt.rMutex.Lock()
-	defer pt.rMutex.Unlock()
+func (dr *DiscardReserved) removeReservationForNode(nodeName string, pod *corev1.Pod) {
+	dr.rMutex.Lock()
+	defer dr.rMutex.Unlock()
 
-	delete(pt.reservationMap[nodeName], pod.GetUID())
+	delete(dr.reservationMap[nodeName], pod.GetUID())
 }
