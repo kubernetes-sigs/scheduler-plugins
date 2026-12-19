@@ -25,6 +25,7 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
+	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/queuesort"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -99,7 +100,13 @@ func New(ctx context.Context, obj runtime.Object, handle fwk.Handle) (fwk.Plugin
 // Less is the function used by the activeQ heap algorithm to sort pods.
 // 1) Sort Pods based on their AppGroup and corresponding service topology graph.
 // 2) Otherwise, follow the strategy of the in-tree QueueSort Plugin (PrioritySort Plugin)
-func (ts *TopologicalSort) Less(pInfo1, pInfo2 fwk.QueuedPodInfo) bool {
+func (ts *TopologicalSort) Less(entity1, entity2 fwk.QueuedEntityInfo) bool {
+	pInfo1, ok1 := entity1.(*framework.QueuedPodInfo)
+	pInfo2, ok2 := entity2.(*framework.QueuedPodInfo)
+	if !ok1 || !ok2 {
+		s := &queuesort.PrioritySort{}
+		return s.Less(entity1, entity2)
+	}
 	p1AppGroup := networkawareutil.GetPodAppGroupLabel(pInfo1.GetPodInfo().GetPod())
 	p2AppGroup := networkawareutil.GetPodAppGroupLabel(pInfo2.GetPodInfo().GetPod())
 	ctx := context.TODO()

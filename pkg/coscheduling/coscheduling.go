@@ -25,9 +25,9 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/cache"
-	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
+	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"sigs.k8s.io/scheduler-plugins/apis/config"
 	"sigs.k8s.io/scheduler-plugins/apis/config/validation"
 	"sigs.k8s.io/scheduler-plugins/apis/scheduling"
@@ -131,11 +131,16 @@ func (cs *Coscheduling) Name() string {
 //  2. Compare the creation timestamps of PodGroups (or their last scheduling failure
 //     timestamps), or the enqueue timestamps of Pods that don't belong to an existing PodGroup.
 //  3. Compare the keys of PodGroups/Pods: <namespace>/<podname>.
-func (cs *Coscheduling) Less(podInfo1, podInfo2 fwk.QueuedPodInfo) bool {
-	prio1 := corev1helpers.PodPriority(podInfo1.GetPodInfo().GetPod())
-	prio2 := corev1helpers.PodPriority(podInfo2.GetPodInfo().GetPod())
+func (cs *Coscheduling) Less(entity1, entity2 fwk.QueuedEntityInfo) bool {
+	prio1 := entity1.GetPriority()
+	prio2 := entity2.GetPriority()
 	if prio1 != prio2 {
 		return prio1 > prio2
+	}
+	podInfo1, ok1 := entity1.(*framework.QueuedPodInfo)
+	podInfo2, ok2 := entity2.(*framework.QueuedPodInfo)
+	if !ok1 || !ok2 {
+		return entity1.GetTimestamp().Before(entity2.GetTimestamp())
 	}
 	creationTime1 := cs.pgMgr.GetCreationTimestamp(context.TODO(), podInfo1.GetPodInfo().GetPod(), podInfo1.GetTimestamp())
 	creationTime2 := cs.pgMgr.GetCreationTimestamp(context.TODO(), podInfo2.GetPodInfo().GetPod(), podInfo2.GetTimestamp())

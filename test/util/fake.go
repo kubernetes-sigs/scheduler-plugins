@@ -100,6 +100,18 @@ func (f *fakeSharedLister) PodGroupStates() fwk.PodGroupStateLister {
 	return nil
 }
 
+func (f *fakeSharedLister) PodGroups() fwk.PodGroupLister {
+	return nil
+}
+
+func (f *fakeSharedLister) CompositePodGroupStates() fwk.CompositePodGroupStateLister {
+	return nil
+}
+
+func (f *fakeSharedLister) CompositePodGroups() fwk.CompositePodGroupLister {
+	return nil
+}
+
 func (f *fakeSharedLister) List() ([]fwk.NodeInfo, error) {
 	return f.nodeInfos, nil
 }
@@ -109,6 +121,10 @@ func (f *fakeSharedLister) HavePodsWithAffinityList() ([]fwk.NodeInfo, error) {
 }
 
 func (f *fakeSharedLister) HavePodsWithRequiredAntiAffinityList() ([]fwk.NodeInfo, error) {
+	return f.havePodsWithRequiredAntiAffinityNodeInfoList, nil
+}
+
+func (f *fakeSharedLister) HavePodsWithRequiredNonHostScopedAntiAffinityList() ([]fwk.NodeInfo, error) {
 	return f.havePodsWithRequiredAntiAffinityNodeInfoList, nil
 }
 

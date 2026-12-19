@@ -153,7 +153,13 @@ profiles:
 						},
 						{
 							Name: "VolumeBinding",
-							Args: &schedconfig.VolumeBindingArgs{BindTimeoutSeconds: 600},
+							Args: &schedconfig.VolumeBindingArgs{
+								BindTimeoutSeconds: 600,
+								Shape: []schedconfig.UtilizationShapePoint{
+									{Utilization: 0, Score: int32(schedconfig.MaxCustomPriorityScore)},
+									{Utilization: 100, Score: 0},
+								},
+							},
 						},
 					},
 				},
@@ -230,7 +236,13 @@ profiles:
 						},
 						{
 							Name: "VolumeBinding",
-							Args: &schedconfig.VolumeBindingArgs{BindTimeoutSeconds: 600},
+							Args: &schedconfig.VolumeBindingArgs{
+								BindTimeoutSeconds: 600,
+								Shape: []schedconfig.UtilizationShapePoint{
+									{Utilization: 0, Score: int32(schedconfig.MaxCustomPriorityScore)},
+									{Utilization: 100, Score: 0},
+								},
+							},
 						},
 					},
 				},
@@ -306,7 +318,13 @@ profiles:
 						},
 						{
 							Name: "VolumeBinding",
-							Args: &schedconfig.VolumeBindingArgs{BindTimeoutSeconds: 600},
+							Args: &schedconfig.VolumeBindingArgs{
+								BindTimeoutSeconds: 600,
+								Shape: []schedconfig.UtilizationShapePoint{
+									{Utilization: 0, Score: int32(schedconfig.MaxCustomPriorityScore)},
+									{Utilization: 100, Score: 0},
+								},
+							},
 						},
 					},
 				},
@@ -379,7 +397,13 @@ profiles:
 						},
 						{
 							Name: "VolumeBinding",
-							Args: &schedconfig.VolumeBindingArgs{BindTimeoutSeconds: 600},
+							Args: &schedconfig.VolumeBindingArgs{
+								BindTimeoutSeconds: 600,
+								Shape: []schedconfig.UtilizationShapePoint{
+									{Utilization: 0, Score: int32(schedconfig.MaxCustomPriorityScore)},
+									{Utilization: 100, Score: 0},
+								},
+							},
 						},
 					},
 				},
