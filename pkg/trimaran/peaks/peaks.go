@@ -86,6 +86,10 @@ func New(ctx context.Context, obj runtime.Object, handle fwk.Handle) (fwk.Plugin
 		return nil, err
 	}
 
+	// Initialize the map here so the decoder populates the map used by Score.
+	if args.NodePowerModel == nil {
+		args.NodePowerModel = make(map[string]config.PowerModel)
+	}
 	err = initNodePowerModels(args.NodePowerModel)
 	if err != nil {
 		logger.Error(err, "Unable to create power model from the input configuration")
