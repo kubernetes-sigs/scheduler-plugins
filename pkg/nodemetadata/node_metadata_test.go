@@ -521,6 +521,66 @@ func TestNormalizeScore(t *testing.T) {
 			// For lowest strategy: lower is better (100 < 150 < 200)
 			expectedOrder: []string{"node-valid-low", "node-valid-medium", "node-valid-high", "node-missing"},
 		},
+		{
+			name: "numeric labels - large value range does not overflow",
+			args: &config.NodeMetadataArgs{
+				MetadataKey:     "priority",
+				MetadataSource:  config.MetadataSourceLabel,
+				MetadataType:    config.MetadataTypeNumber,
+				ScoringStrategy: config.ScoringStrategyHighest,
+			},
+			nodes: []*v1.Node{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "node-low",
+						Labels: map[string]string{"priority": "-1e17"},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "node-medium",
+						Labels: map[string]string{"priority": "0"},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "node-high",
+						Labels: map[string]string{"priority": "1e17"},
+					},
+				},
+			},
+			expectedOrder: []string{"node-high", "node-medium", "node-low"},
+		},
+		{
+			name: "numeric labels - value range wider than int64 does not overflow",
+			args: &config.NodeMetadataArgs{
+				MetadataKey:     "priority",
+				MetadataSource:  config.MetadataSourceLabel,
+				MetadataType:    config.MetadataTypeNumber,
+				ScoringStrategy: config.ScoringStrategyHighest,
+			},
+			nodes: []*v1.Node{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "node-low",
+						Labels: map[string]string{"priority": "-9e18"},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "node-medium",
+						Labels: map[string]string{"priority": "0"},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "node-high",
+						Labels: map[string]string{"priority": "9e18"},
+					},
+				},
+			},
+			expectedOrder: []string{"node-high", "node-medium", "node-low"},
+		},
 	}
 
 	for _, tt := range tests {
