@@ -32,3 +32,8 @@ func (c *candidate) Victims() *extenderv1.Victims {
 func (c *candidate) Name() string {
 	return c.name
 }
+
+// NumPodGroupDisruptions returns 0.
+func (c *candidate) NumPodGroupDisruptions() int {
+	return 0
+}
