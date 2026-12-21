@@ -32,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 
+	apiconfig "sigs.k8s.io/scheduler-plugins/apis/config"
 	nrtcache "sigs.k8s.io/scheduler-plugins/pkg/noderesourcetopology/cache"
 	tu "sigs.k8s.io/scheduler-plugins/test/util"
 )
@@ -686,7 +687,7 @@ func TestNodeResourceTopology(t *testing.T) {
 	}
 
 	tm := TopologyMatch{
-		nrtCache: nrtcache.NewPassthrough(testr.New(t), fakeClient),
+		nrtCache: nrtcache.NewPassthrough(testr.New(t), fakeClient, nil, apiconfig.PreemptionDisabled),
 	}
 
 	for _, tt := range tests {
@@ -905,7 +906,7 @@ func TestNodeResourceTopologyMultiContainerPodScope(t *testing.T) {
 			}
 
 			tm := TopologyMatch{
-				nrtCache: nrtcache.NewPassthrough(testr.New(t), fakeClient),
+				nrtCache: nrtcache.NewPassthrough(testr.New(t), fakeClient, nil, apiconfig.PreemptionDisabled),
 			}
 
 			nodeInfo := framework.NewNodeInfo()
@@ -1167,7 +1168,7 @@ func TestNodeResourceTopologyMultiContainerContainerScope(t *testing.T) {
 			}
 
 			tm := TopologyMatch{
-				nrtCache: nrtcache.NewPassthrough(testr.New(t), fakeClient),
+				nrtCache: nrtcache.NewPassthrough(testr.New(t), fakeClient, nil, apiconfig.PreemptionDisabled),
 			}
 
 			nodeInfo := framework.NewNodeInfo()
@@ -1342,7 +1343,7 @@ func TestFilterMissingTopologyDataPolicy(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tm := TopologyMatch{
-				nrtCache:         nrtcache.NewPassthrough(testr.New(t), fakeClient),
+				nrtCache:         nrtcache.NewPassthrough(testr.New(t), fakeClient, nil, apiconfig.PreemptionDisabled),
 				rejectWithoutNRT: tt.rejectWithoutNRT,
 			}
 

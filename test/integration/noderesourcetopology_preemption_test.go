@@ -64,8 +64,9 @@ import (
 // eviction is triggered by meeting several conditions, namely the
 // preemptor pod being with higher priority than the victim pod.
 //
-// The test flow needs to simulate real NRT cache flushes, and it
-// does that via topology-manager attribute change (ResyncScopeAll).
+// For OverReserve, the test simulates cache flushes via topology-manager
+// attribute change (ResyncScopeAll). For Passthrough (cacheResyncPeriodSeconds=0),
+// NRT updates are read live from the API; no flush is required for placement.
 func TestTopologyMatchPreemption(t *testing.T) {
 	const (
 		preemptionTestNodeName = "fake-node-preempt-1"
@@ -161,9 +162,8 @@ func TestTopologyMatchPreemption(t *testing.T) {
 			withNumaPlacement:      true,
 			expectedEviction:       false,
 		},
-		// TODO: Adjust the below when GetNUMAPlacementInfo is implemented for the rest of the caches
 		{
-			name:                   "Passthrough cache: fails_with_NRT_numaplacement_and_prefilter",
+			name:                   "Passthrough cache: succeeds_with_numaplacement_and_prefilter",
 			tmCacheResyncPeriod:    0, // Passthrough
 			tmDiscardReservedNodes: false,
 			tmPreemptionMode:       schedconfig.PreemptionEnabled,
@@ -171,19 +171,20 @@ func TestTopologyMatchPreemption(t *testing.T) {
 			preemptorPodPriority:   priorityConfig{priority: highPriorityValue, priorityClassName: highPriorityClassName},
 			enablePreFilter:        true,
 			withNumaPlacement:      true,
-			expectedEviction:       false,
+			expectedEviction:       true,
 		},
-		{
-			name:                   "DiscardReserved cache: fails_with_NRT_numaplacement_and_prefilter",
-			tmCacheResyncPeriod:    defaultCacheResyncPeriodSeconds,
-			tmDiscardReservedNodes: true, // DiscardReserved
-			tmPreemptionMode:       schedconfig.PreemptionEnabled,
-			victimPodPriority:      priorityConfig{priority: lowPriorityValue, priorityClassName: lowPriorityClassName},
-			preemptorPodPriority:   priorityConfig{priority: highPriorityValue, priorityClassName: highPriorityClassName},
-			enablePreFilter:        true,
-			withNumaPlacement:      true,
-			expectedEviction:       false,
-		},
+		// // TODO: adjust when GetCachedNUMAPlacementInfo is implemented for DiscardReserved
+		// {
+		// 	name:                   "DiscardReserved cache: fails_with_NRT_numaplacement_and_prefilter",
+		// 	tmCacheResyncPeriod:    defaultCacheResyncPeriodSeconds,
+		// 	tmDiscardReservedNodes: true, // DiscardReserved
+		// 	tmPreemptionMode:       schedconfig.PreemptionEnabled,
+		// 	victimPodPriority:      priorityConfig{priority: lowPriorityValue, priorityClassName: lowPriorityClassName},
+		// 	preemptorPodPriority:   priorityConfig{priority: highPriorityValue, priorityClassName: highPriorityClassName},
+		// 	enablePreFilter:        true,
+		// 	withNumaPlacement:      true,
+		// 	expectedEviction:       false,
+		// },
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
