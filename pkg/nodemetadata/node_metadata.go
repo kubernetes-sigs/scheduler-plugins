@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/bits"
 	"strconv"
 	"time"
 
@@ -193,16 +194,22 @@ func (nm *NodeMetadata) NormalizeScore(ctx context.Context, state framework.Cycl
 		return nil
 	}
 
-	// Normalize scores to [MinNodeScore, MaxNodeScore] range
-	oldRange := maxScore - minScore
-	newRange := framework.MaxNodeScore - validLowerBound
+	// Normalize scores to [MinNodeScore, MaxNodeScore] range.
+	// Raw scores can span the whole int64 range, so compute the differences as
+	// uint64 and the scaling with 128-bit intermediates to avoid overflow.
+	oldRange := uint64(maxScore) - uint64(minScore)
+	newRange := uint64(framework.MaxNodeScore - validLowerBound)
 
 	for i := range scores {
 		if scores[i].Score == invalidScore {
 			scores[i].Score = framework.MinNodeScore
 			continue
 		}
-		scores[i].Score = ((scores[i].Score-minScore)*newRange)/oldRange + validLowerBound
+		hi, lo := bits.Mul64(uint64(scores[i].Score)-uint64(minScore), newRange)
+		// hi < oldRange always holds because the difference is at most oldRange
+		// and newRange is far below 2^64, so Div64 cannot panic.
+		quo, _ := bits.Div64(hi, lo, oldRange)
+		scores[i].Score = int64(quo) + validLowerBound
 	}
 
 	logger.V(10).Info("Normalized scores: ", "scores", scores, "pod", pod.Name)
