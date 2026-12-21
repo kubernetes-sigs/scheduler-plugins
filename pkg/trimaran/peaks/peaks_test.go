@@ -123,7 +123,6 @@ func TestPeaksNew(t *testing.T) {
 
 	peaksArgs := pluginConfig.PeaksArgs{
 		WatcherAddress: server.URL,
-		NodePowerModel: map[string]pluginConfig.PowerModel{},
 	}
 	peaksConfig := config.PluginConfig{
 		Name: Name,
@@ -147,6 +146,16 @@ func TestPeaksNew(t *testing.T) {
 	p, err := New(ctx, &peaksArgs, fh)
 	assert.NotNil(t, p)
 	assert.Nil(t, err)
+	model := peaksArgs.NodePowerModel["node-1"]
+	assert.Equal(t, data["node-1"], map[string]float64{"k0": model.K0, "k1": model.K1, "k2": model.K2})
+
+	// Inline models take precedence over the file.
+	inline := pluginConfig.PowerModel{K1: 42}
+	peaksArgs.NodePowerModel = map[string]pluginConfig.PowerModel{"node-1": inline}
+	p, err = New(ctx, &peaksArgs, fh)
+	assert.NotNil(t, p)
+	assert.Nil(t, err)
+	assert.Equal(t, inline, peaksArgs.NodePowerModel["node-1"])
 
 	peaksConfig = config.PluginConfig{
 		Name: Name,
