@@ -106,7 +106,7 @@ type Interface interface {
 
 	// GetCachedNUMAPlacementInfo retrieves the NUMAPlacement info for the given node.
 	// It will be used to get the NUMAPlacement info for the given node.
-	GetCachedNUMAPlacementInfo(nodeName string) *numaplacement.EncodedInfo
+	GetCachedNUMAPlacementInfo(ctx context.Context, nodeName string) *numaplacement.EncodedInfo
 
 	// NodeMaybeOverReserved declares a node was filtered out for not enough resources available.
 	// This means this node is eligible for a resync. When a node is marked discarded (dirty), it matters not

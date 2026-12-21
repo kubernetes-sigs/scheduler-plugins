@@ -64,8 +64,9 @@ import (
 // eviction is triggered by meeting several conditions, namely the
 // preemptor pod being with higher priority than the victim pod.
 //
-// The test flow needs to simulate real NRT cache flushes, and it
-// does that via topology-manager attribute change (ResyncScopeAll).
+// For OverReserve, the test simulates cache flushes via topology-manager
+// attribute change (ResyncScopeAll). For DiscardReserved, NRT updates are
+// read live from the API; no flush is required for placement.
 func TestTopologyMatchPreemption(t *testing.T) {
 	const (
 		preemptionTestNodeName = "fake-node-preempt-1"
@@ -161,7 +162,7 @@ func TestTopologyMatchPreemption(t *testing.T) {
 			withNumaPlacement:      true,
 			expectedEviction:       false,
 		},
-		// TODO: Adjust the below when GetNUMAPlacementInfo is implemented for the rest of the caches
+		// TODO: Adjust the below when GetNUMAPlacementInfo is implemented for Passthrough
 		{
 			name:                   "Passthrough cache: fails_with_NRT_numaplacement_and_prefilter",
 			tmCacheResyncPeriod:    0, // Passthrough
@@ -174,15 +175,15 @@ func TestTopologyMatchPreemption(t *testing.T) {
 			expectedEviction:       false,
 		},
 		{
-			name:                   "DiscardReserved cache: fails_with_NRT_numaplacement_and_prefilter",
-			tmCacheResyncPeriod:    defaultCacheResyncPeriodSeconds,
+			name:                   "DiscardReserved cache: succeeds_with_numaplacement_and_prefilter",
+			tmCacheResyncPeriod:    0,    // optional but avoids confusing with overreserve cache
 			tmDiscardReservedNodes: true, // DiscardReserved
 			tmPreemptionMode:       schedconfig.PreemptionEnabled,
 			victimPodPriority:      priorityConfig{priority: lowPriorityValue, priorityClassName: lowPriorityClassName},
 			preemptorPodPriority:   priorityConfig{priority: highPriorityValue, priorityClassName: highPriorityClassName},
 			enablePreFilter:        true,
 			withNumaPlacement:      true,
-			expectedEviction:       false,
+			expectedEviction:       true,
 		},
 	} {
 		tc := tc
@@ -376,6 +377,9 @@ func makeNRTSchedTestContextWithPreemption(t *testing.T, cacheResyncPeriod int64
 	cfg.Profiles[0].Plugins.Filter.Enabled = append(cfg.Profiles[0].Plugins.Filter.Enabled, schedapi.Plugin{Name: noderesourcetopology.Name})
 	cfg.Profiles[0].Plugins.Reserve.Enabled = append(cfg.Profiles[0].Plugins.Reserve.Enabled, schedapi.Plugin{Name: noderesourcetopology.Name})
 	cfg.Profiles[0].Plugins.Score.Enabled = append(cfg.Profiles[0].Plugins.Score.Enabled, schedapi.Plugin{Name: noderesourcetopology.Name})
+	// PostBind is required for DiscardReserved to clear the reservationMap after bind;
+	// OverReserve/Passthrough treat it as a no-op.
+	cfg.Profiles[0].Plugins.PostBind.Enabled = append(cfg.Profiles[0].Plugins.PostBind.Enabled, schedapi.Plugin{Name: noderesourcetopology.Name})
 	cfg.Profiles[0].PluginConfig = append(cfg.Profiles[0].PluginConfig, schedapi.PluginConfig{
 		Name: noderesourcetopology.Name,
 		Args: &matchArgs,
