@@ -197,3 +197,36 @@ func TestGetPreemptionMode(t *testing.T) {
 		})
 	}
 }
+
+func TestTerminatedOwnPodsDetectEnabled(t *testing.T) {
+	testCases := []struct {
+		description    string
+		preemptionMode apiconfig.PreemptionMode
+		expected       bool
+	}{
+		{
+			description:    "disabled does not enable terminated own-pods detection",
+			preemptionMode: apiconfig.PreemptionDisabled,
+			expected:       false,
+		},
+		{
+			description:    "enabled turns on terminated own-pods detection",
+			preemptionMode: apiconfig.PreemptionEnabled,
+			expected:       true,
+		},
+		{
+			description:    "unknown mode does not enable terminated own-pods detection",
+			preemptionMode: apiconfig.PreemptionMode("not-a-mode"),
+			expected:       false,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.description, func(t *testing.T) {
+			got := terminatedOwnPodsDetectEnabled(testCase.preemptionMode)
+			if got != testCase.expected {
+				t.Errorf("terminatedOwnPodsDetectEnabled(%q) got %v expected %v", testCase.preemptionMode, got, testCase.expected)
+			}
+		})
+	}
+}

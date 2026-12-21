@@ -25,7 +25,7 @@ the setup would be complex and likely fragile, so this option is never fully exp
 When both the main scheduler and the secondary scheduler bind pods to nodes, the latter needs to deal with the fact
 that pods can be scheduled outside its own control; thus, the expected computed state need to be robust against
 this form of interference. The logic to deal with this interference is implemented in the
-[foreign pods][1] [management](https://github.com/kubernetes-sigs/scheduler-plugins/blob/master/pkg/noderesourcetopology/cache/foreign_pods.go).
+[foreign pods][1] [management](https://github.com/kubernetes-sigs/scheduler-plugins/blob/master/pkg/noderesourcetopology/cache/pod_handlers.go).
 
 While NRT runs as secondary scheduler, this form of interference is practically unavoidable.
 The effect of the interference would be slower scheduling cycle, because the NRT plugin will need to compute the
