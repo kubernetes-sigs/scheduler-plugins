@@ -2,6 +2,8 @@ package sysched
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -15,6 +17,7 @@ import (
 	clientsetfake "k8s.io/client-go/kubernetes/fake"
 	clientscheme "k8s.io/client-go/kubernetes/scheme"
 	restclient "k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/cache"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/defaultbinder"
@@ -817,4 +820,111 @@ func TestNew(t *testing.T) {
 	sys, err := New(ctx, &args, fr)
 	assert.Nil(t, err)
 	assert.NotNil(t, sys)
+}
+
+func TestPodDeletedTombstone(t *testing.T) {
+	pod := st.MakePod().Name("pod1").Annotation("seccomp.security.alpha.kubernetes.io",
+		"localhost/operator/default/z-seccomp.json").Node("test").Obj()
+	tests := []struct {
+		name             string
+		obj              interface{}
+		expectedPodNum   int
+		expectedSyscalls int
+	}{
+		{
+			name:             "pod",
+			obj:              pod,
+			expectedPodNum:   0,
+			expectedSyscalls: 0,
+		},
+		{
+			name:             "tombstone wrapping a pod",
+			obj:              cache.DeletedFinalStateUnknown{Key: "default/pod1", Obj: pod},
+			expectedPodNum:   0,
+			expectedSyscalls: 0,
+		},
+		{
+			name:             "tombstone wrapping something that is not a pod",
+			obj:              cache.DeletedFinalStateUnknown{Key: "test", Obj: &v1.Node{}},
+			expectedPodNum:   1,
+			expectedSyscalls: len(spoResponse1.Spec.Syscalls[0].Names),
+		},
+		{
+			name:             "object that is not a pod",
+			obj:              &v1.Node{},
+			expectedPodNum:   1,
+			expectedSyscalls: len(spoResponse1.Spec.Syscalls[0].Names),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sys, err := mockSysched()
+			assert.NoError(t, err)
+			sys.addPod(pod)
+			sys.podDeleted(tt.obj)
+			assert.EqualValues(t, tt.expectedPodNum, len(sys.HostToPods["test"]))
+			assert.EqualValues(t, tt.expectedSyscalls, len(sys.HostSyscalls["test"]))
+		})
+	}
+}
+
+func TestPodsWithSameNameInDifferentNamespaces(t *testing.T) {
+	sys, err := mockSysched()
+	assert.NoError(t, err)
+	a := st.MakePod().Namespace("a").Name("web").Annotation("seccomp.security.alpha.kubernetes.io",
+		"localhost/operator/default/z-seccomp.json").Node("test").Obj()
+	b := st.MakePod().Namespace("b").Name("web").Annotation("seccomp.security.alpha.kubernetes.io",
+		"localhost/operator/default/x-seccomp.json").Node("test").Obj()
+
+	sys.addPod(a)
+	sys.addPod(b)
+	assert.Len(t, sys.HostToPods["test"], 2)
+	assert.EqualValues(t, sys.getSyscalls(a).Union(sys.getSyscalls(b)).Len(), len(sys.HostSyscalls["test"]))
+
+	sys.removePod(a)
+	if assert.Len(t, sys.HostToPods["test"], 1) {
+		assert.Equal(t, "b", sys.HostToPods["test"][0].Namespace)
+	}
+	assert.EqualValues(t, sys.getSyscalls(b).Len(), len(sys.HostSyscalls["test"]))
+}
+
+// The informer goroutine updates the per-node state while the scheduler scores
+// nodes in parallel. Run with -race.
+func TestPodEventsConcurrentWithScore(t *testing.T) {
+	sys, err := mockSysched()
+	assert.NoError(t, err)
+	annotations := []string{
+		"localhost/operator/default/z-seccomp.json",
+		"localhost/operator/default/x-seccomp.json",
+	}
+	scored := st.MakePod().Name("scored").Annotation("seccomp.security.alpha.kubernetes.io",
+		annotations[1]).Obj()
+
+	const iterations = 40
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			pod := st.MakePod().Name(fmt.Sprintf("pod-%d", i)).Annotation(
+				"seccomp.security.alpha.kubernetes.io", annotations[i%2]).Node("test").Obj()
+			sys.addPod(pod)
+			if i%2 == 1 {
+				sys.podDeleted(pod)
+			}
+		}
+	}()
+	for s := 0; s < 2; s++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			nodeInfo := framework.NewNodeInfo()
+			nodeInfo.SetNode(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "test"}})
+			for i := 0; i < iterations; i++ {
+				sys.Score(context.Background(), nil, scored, nodeInfo)
+			}
+		}()
+	}
+	wg.Wait()
+	assert.Len(t, sys.HostToPods["test"], iterations/2)
 }

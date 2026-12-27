@@ -5,11 +5,14 @@ import (
 	"fmt"
 	"math"
 	"path"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/containers/common/pkg/seccomp"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	clientscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/cache"
@@ -40,6 +43,12 @@ type SySched struct {
 	DefaultProfileNamespace string
 	DefaultProfileName      string
 	WeightedSyscallProfile  string
+
+	// mu guards HostToPods and HostSyscalls. The pod event handlers write them
+	// while the scheduler scores nodes in parallel.
+	mu sync.RWMutex
+	// exMu guards ExSAvg and ExSAvgCount, which every Score call updates.
+	exMu sync.Mutex
 }
 
 var _ fwk.ScorePlugin = &SySched{}
@@ -250,7 +259,13 @@ func (sc *SySched) Score(ctx context.Context, cs fwk.CycleState, pod *v1.Pod, no
 		return math.MaxInt64, nil
 	}
 
+	// remove() reorders the pod slice in place, so take a copy instead of
+	// ranging over it after the lock is released. The syscall sets are replaced
+	// on every update and never modified, so sharing one is safe.
+	sc.mu.RLock()
 	_, hostSyscalls := sc.getHostSyscalls(node.Name)
+	hostPods := slices.Clone(sc.HostToPods[node.Name])
+	sc.mu.RUnlock()
 
 	// when a host or node does not have any pods
 	// running, the extraneous syscall score is zero
@@ -264,16 +279,19 @@ func (sc *SySched) Score(ctx context.Context, cs fwk.CycleState, pod *v1.Pod, no
 	// add the difference existing pods will see if new Pod is added into this host
 	newHostSyscalls := hostSyscalls.Clone()
 	newHostSyscalls = newHostSyscalls.Union(podSyscalls)
-	for _, p := range sc.HostToPods[node.Name] {
+	for _, p := range hostPods {
 		podSyscalls = sc.getSyscalls(p)
 		diffSyscalls = newHostSyscalls.Difference(podSyscalls)
 		totalDiffs += sc.calcScore(diffSyscalls)
 	}
 
+	sc.exMu.Lock()
 	sc.ExSAvg = sc.ExSAvg + (float64(totalDiffs)-sc.ExSAvg)/float64(sc.ExSAvgCount)
 	sc.ExSAvgCount += 1
+	exSAvg := sc.ExSAvg
+	sc.exMu.Unlock()
 
-	logger.V(10).Info("Score: ", "totalDiffs", totalDiffs, "ExSAvg", sc.ExSAvg, "pod", pod.Name, "node", nodeName)
+	logger.V(10).Info("Score: ", "totalDiffs", totalDiffs, "ExSAvg", exSAvg, "pod", pod.Name, "node", nodeName)
 
 	return int64(totalDiffs), nil
 }
@@ -292,6 +310,7 @@ func (sc *SySched) ScoreExtensions() fwk.ScoreExtensions {
 	return sc
 }
 
+// getHostSyscalls must be called with sc.mu held.
 func (sc *SySched) getHostSyscalls(nodeName string) (int, sets.Set[string]) {
 	count := 0
 	h, ok := sc.HostSyscalls[nodeName]
@@ -302,12 +321,16 @@ func (sc *SySched) getHostSyscalls(nodeName string) (int, sets.Set[string]) {
 	return h.Len(), h
 }
 
+// updateHostSyscalls must be called with sc.mu held.
 func (sc *SySched) updateHostSyscalls(pod *v1.Pod) {
 	syscall := sc.getSyscalls(pod)
 	sc.HostSyscalls[pod.Spec.NodeName] = sc.HostSyscalls[pod.Spec.NodeName].Union(syscall)
 }
 
 func (sc *SySched) addPod(pod *v1.Pod) {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+
 	nodeName := pod.Spec.NodeName
 	name := pod.Name
 
@@ -321,7 +344,7 @@ func (sc *SySched) addPod(pod *v1.Pod) {
 	}
 
 	for _, p := range sc.HostToPods[nodeName] {
-		if p.Name == name {
+		if p.Namespace == pod.Namespace && p.Name == name {
 			return
 		}
 	}
@@ -344,6 +367,9 @@ func (sc *SySched) recomputeHostSyscalls(pods []*v1.Pod) sets.Set[string] {
 }
 
 func (sc *SySched) removePod(pod *v1.Pod) {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+
 	logger := sc.logger
 	nodeName := pod.Spec.NodeName
 
@@ -353,7 +379,7 @@ func (sc *SySched) removePod(pod *v1.Pod) {
 		return
 	}
 	for i, p := range sc.HostToPods[nodeName] {
-		if p.Name == pod.Name {
+		if p.Namespace == pod.Namespace && p.Name == pod.Name {
 			sc.HostToPods[nodeName] = remove(sc.HostToPods[nodeName], i)
 			sc.HostSyscalls[nodeName] = sc.recomputeHostSyscalls(sc.HostToPods[nodeName])
 			c, _ := sc.getHostSyscalls(nodeName)
@@ -390,7 +416,21 @@ func (sc *SySched) podUpdated(old, new interface{}) {
 
 func (sc *SySched) podDeleted(obj interface{}) {
 	logger := sc.logger
-	pod := obj.(*v1.Pod)
+	var pod *v1.Pod
+	switch t := obj.(type) {
+	case *v1.Pod:
+		pod = t
+	case cache.DeletedFinalStateUnknown:
+		var ok bool
+		pod, ok = t.Obj.(*v1.Pod)
+		if !ok {
+			utilruntime.HandleError(fmt.Errorf("unable to convert object %T to *v1.Pod", t.Obj))
+			return
+		}
+	default:
+		utilruntime.HandleError(fmt.Errorf("unable to handle object: %T", obj))
+		return
+	}
 	logger.V(10).Info(fmt.Sprintf("POD DELETED: %s/%s", pod.Namespace, pod.Name))
 	sc.removePod(pod)
 }
